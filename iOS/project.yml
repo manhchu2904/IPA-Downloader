@@ -1,23 +1,23 @@
-name: DLiPA2
+name: ipadl
 options:
-  bundleIdPrefix: com.dlipa2
+  bundleIdPrefix: com.ipadl
   deploymentTarget:
     iOS: "15.0"
   xcodeVersion: "16.0"
 
 targets:
-  DLiPA2:
+  ipadl:
     type: application
     platform: iOS
     deploymentTarget: "15.0"
     sources:
-      - path: DLiPA2
+      - path: ipadl
         excludes:
           - "*.entitlements"
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.dlipa2.app
-        INFOPLIST_FILE: DLiPA2/Info.plist
+        PRODUCT_BUNDLE_IDENTIFIER: com.ipadl.app
+        INFOPLIST_FILE: ipadl/Info.plist
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         SWIFT_VERSION: "5.9"
         TARGETED_DEVICE_FAMILY: "1,2"

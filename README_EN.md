@@ -56,7 +56,7 @@ Built on top of [`majd/ipatool`](https://github.com/majd/ipatool) via `gomobile`
 │       └── installer.go              # Local OTA installer server
 ├── iOS/
 │   ├── project.yml                   # XcodeGen configuration
-│   └── DLiPA2/                       # SwiftUI source code
+│   └── ipadl/                        # SwiftUI source code
 └── scripts/
     ├── build-xcframework.sh          # Builds libunicorn.a & Ipatoolbridge.xcframework
     └── patches/unicorn-ios.patch     # Unicorn 2.1.4 iOS arm64 patch

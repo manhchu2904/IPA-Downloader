@@ -1,3 +1,3 @@
-module github.com/dlipa2/core
+module github.com/ipadl/core
 
 go 1.26

@@ -39,7 +39,7 @@ jobs:
           elif [ -n "${{ inputs.version }}" ]; then
             RAW_TAG="${{ inputs.version }}"
           else
-            RAW_TAG=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" iOS/DLiPA2/Info.plist)
+            RAW_TAG=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" iOS/ipadl/Info.plist)
           fi
 
           APP_VERSION="${RAW_TAG#v}"
@@ -52,8 +52,8 @@ jobs:
 
           echo "Resolved Version: ${APP_VERSION} (Tag: ${RELEASE_TAG}, Build: ${BUILD_NUMBER})"
 
-          /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${APP_VERSION}" iOS/DLiPA2/Info.plist
-          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${BUILD_NUMBER}" iOS/DLiPA2/Info.plist
+          /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${APP_VERSION}" iOS/ipadl/Info.plist
+          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${BUILD_NUMBER}" iOS/ipadl/Info.plist
 
           echo "app_version=${APP_VERSION}" >> "$GITHUB_OUTPUT"
           echo "release_tag=${RELEASE_TAG}" >> "$GITHUB_OUTPUT"
@@ -87,8 +87,8 @@ jobs:
         working-directory: iOS
         run: |
           xcodebuild \
-            -project DLiPA2.xcodeproj \
-            -scheme DLiPA2 \
+            -project ipadl.xcodeproj \
+            -scheme ipadl \
             -configuration Release \
             -sdk iphoneos \
             -arch arm64 \
@@ -103,8 +103,8 @@ jobs:
       - name: Package Release IPA
         working-directory: iOS
         run: |
-          APP_PATH="build/Build/Products/Release-iphoneos/DLiPA2.app"
-          codesign --force --sign - --entitlements DLiPA2/DLiPA2.entitlements --timestamp=none "$APP_PATH"
+          APP_PATH="build/Build/Products/Release-iphoneos/ipadl.app"
+          codesign --force --sign - --entitlements ipadl/ipadl.entitlements --timestamp=none "$APP_PATH"
           mkdir -p dist/Payload
           cp -R "$APP_PATH" dist/Payload/
           cd dist

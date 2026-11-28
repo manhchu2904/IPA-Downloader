@@ -21,7 +21,7 @@ final class IPAToolService: ObservableObject {
 
     private var client: IpatoolbridgeClient?
     // Concurrent queue so long-running downloads never block search, login, or version lookups.
-    private let workQueue = DispatchQueue(label: "com.dlipa2.ipatool.work", qos: .userInitiated, attributes: .concurrent)
+    private let workQueue = DispatchQueue(label: "com.ipadl.ipatool.work", qos: .userInitiated, attributes: .concurrent)
     private let decoder = JSONDecoder()
     private let encoder = JSONEncoder()
     private var versionMetadataCache: [String: VersionMetadata] = [:]
@@ -47,10 +47,6 @@ final class IPAToolService: ObservableObject {
         do {
             let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             let baseDir = appSupport.appendingPathComponent("IPADownloaderCore", isDirectory: true)
-            let oldBaseDir = appSupport.appendingPathComponent("DLiPA2Core", isDirectory: true)
-            if !FileManager.default.fileExists(atPath: baseDir.path), FileManager.default.fileExists(atPath: oldBaseDir.path) {
-                try? FileManager.default.moveItem(at: oldBaseDir, to: baseDir)
-            }
             try FileManager.default.createDirectory(at: baseDir, withIntermediateDirectories: true)
 
             let cacheFile = baseDir.appendingPathComponent("version_metadata_cache.json")

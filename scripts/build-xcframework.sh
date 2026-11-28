@@ -40,7 +40,7 @@ FRAMEWORKS_DIR="$ROOT_DIR/iOS/Frameworks"
 mkdir -p "$FRAMEWORKS_DIR"
 
 SDKROOT="$(xcrun --sdk iphoneos --show-sdk-path)"
-BUILD_DIR="$(mktemp -d /tmp/dlipa2-build.XXXXXX)"
+BUILD_DIR="$(mktemp -d /tmp/ipadl-build.XXXXXX)"
 trap 'rm -rf "$BUILD_DIR"' EXIT
 
 echo "==> [1/3] Building patched Unicorn 2.1.4 (libunicorn.a, $CMAKE_BUILD_TYPE) for iOS arm64..."

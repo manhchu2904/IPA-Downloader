@@ -56,7 +56,7 @@
 │       └── installer.go              # Máy chủ cục bộ cài đặt OTA
 ├── iOS/
 │   ├── project.yml                   # Cấu hình XcodeGen
-│   └── DLiPA2/                       # Giao diện SwiftUI
+│   └── ipadl/                        # Giao diện SwiftUI
 └── scripts/
     ├── build-xcframework.sh          # Script build libunicorn.a và Ipatoolbridge.xcframework
     └── patches/unicorn-ios.patch     # Bản vá Unicorn 2.1.4 cho iOS arm64
