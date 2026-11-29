@@ -272,3 +272,18 @@ struct InstallerCertChainPayload: Codable {
     let caDer: Data
     let leafDer: Data
 }
+
+struct AccountBackupEntry: Codable {
+    let id: String
+    let email: String
+    let keychainData: Data
+    let cookiesData: Data?
+    let ownedAppsCacheData: Data?
+}
+
+struct AccountBackupPayload: Codable {
+    let version: Int
+    let createdAt: Date
+    let deviceMac: String?
+    let accounts: [AccountBackupEntry]
+}

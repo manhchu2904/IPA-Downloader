@@ -125,6 +125,19 @@ struct ContentView: View {
         }
         .animation(.spring(response: 0.34, dampingFraction: 0.84), value: service.activeToast?.id)
         .animation(.spring(response: 0.3, dampingFraction: 0.86), value: service.isBottomSelectionBarVisible)
+        .onOpenURL { url in
+            if url.pathExtension.lowercased() == "ipadlbackup" {
+                withAnimation(.easeInOut(duration: 0.24)) {
+                    selectedTab = .accounts
+                }
+                service.stageIncomingAccountBackup(url: url)
+            } else {
+                withAnimation(.easeInOut(duration: 0.24)) {
+                    selectedTab = .downloads
+                }
+                service.importIPAFiles(from: [url], autoInstallSingle: true)
+            }
+        }
     }
 
     private func toastGradient(for kind: AppToastKind) -> LinearGradient {

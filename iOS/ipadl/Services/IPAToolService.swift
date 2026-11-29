@@ -1,5 +1,7 @@
 import Foundation
 import SwiftUI
+import UIKit
+import CryptoKit
 import Darwin
 import Security
 import Ipatoolbridge
@@ -27,6 +29,8 @@ final class IPAToolService: ObservableObject {
     @Published var installTotalBytes: Int64 = 0
     @Published var installPercent: Double = 0
     @Published var initError: String?
+    @Published var pendingFileToInstall: DownloadedIPA?
+    @Published var pendingBackupImportURL: URL?
 
     private var client: IpatoolbridgeClient?
     // Concurrent queue so long-running downloads never block search, login, or version lookups.
@@ -94,6 +98,7 @@ final class IPAToolService: ObservableObject {
                 throw err ?? NSError(domain: "IPADownloader", code: -1, userInfo: [NSLocalizedDescriptionKey: "Failed to initialize Go core"])
             }
             self.client = initialized
+            _ = self.downloadsDirectory
             restoreDownloadsQueue()
 
             NotificationCenter.default.addObserver(
@@ -205,6 +210,272 @@ final class IPAToolService: ObservableObject {
             try client.removeAccount(account.id)
         }
         await refreshAccounts()
+    }
+
+    // MARK: - Encrypted Account Backup & Migration (.ipadlbackup)
+
+    private static let backupMagicHeader = Data("IPADLBAK1".utf8)
+
+    func stageIncomingAccountBackup(url: URL) {
+        let fm = FileManager.default
+        let hasScope = url.startAccessingSecurityScopedResource()
+        defer {
+            if hasScope {
+                url.stopAccessingSecurityScopedResource()
+            }
+        }
+
+        let stagingDir = fm.temporaryDirectory.appendingPathComponent("backup_import", isDirectory: true)
+        try? fm.createDirectory(at: stagingDir, withIntermediateDirectories: true)
+        let stagedURL = stagingDir.appendingPathComponent(url.lastPathComponent)
+        if url.resolvingSymlinksInPath().standardizedFileURL != stagedURL.resolvingSymlinksInPath().standardizedFileURL {
+            try? fm.removeItem(at: stagedURL)
+            do {
+                try fm.copyItem(at: url, to: stagedURL)
+            } catch {
+                DebugLogger.log("stageIncomingAccountBackup error: \(error.localizedDescription)")
+                showToast(
+                    kind: .info,
+                    icon: "exclamationmark.triangle.fill",
+                    title: "Không thể mở file sao lưu",
+                    subtitle: error.localizedDescription
+                )
+                return
+            }
+        }
+        pendingBackupImportURL = stagedURL
+    }
+
+    func exportAccountsBackup(password: String, includePasswords: Bool) throws -> URL {
+        guard let baseDirURL else {
+            throw NSError(domain: "IPADownloader", code: -1, userInfo: [NSLocalizedDescriptionKey: "Core not initialized"])
+        }
+        guard !accounts.isEmpty else {
+            throw NSError(domain: "IPADownloader", code: -10, userInfo: [NSLocalizedDescriptionKey: "Chưa có tài khoản Apple ID nào để sao lưu."])
+        }
+        guard password.count >= 4 else {
+            throw NSError(domain: "IPADownloader", code: -11, userInfo: [NSLocalizedDescriptionKey: "Mật khẩu bảo vệ cần tối thiểu 4 ký tự."])
+        }
+
+        let fm = FileManager.default
+        let macURL = baseDirURL.appendingPathComponent("device_mac.txt")
+        let deviceMac = (try? String(contentsOf: macURL, encoding: .utf8))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        var entries: [AccountBackupEntry] = []
+        for account in accounts {
+            let accDir = baseDirURL
+                .appendingPathComponent("accounts", isDirectory: true)
+                .appendingPathComponent(account.id, isDirectory: true)
+            let keychainURL = accDir.appendingPathComponent("keychain.json")
+            guard let rawKeychain = try? Data(contentsOf: keychainURL), !rawKeychain.isEmpty else {
+                continue
+            }
+            let exportedKeychain = includePasswords ? rawKeychain : Self.stripPasswordsFromKeychainJSON(rawKeychain)
+            let cookiesURL = accDir.appendingPathComponent("cookies.json")
+            let cookiesData = try? Data(contentsOf: cookiesURL)
+            let ownedCacheData = ownedAppsCacheURL(for: account.id).flatMap { try? Data(contentsOf: $0) }
+
+            entries.append(
+                AccountBackupEntry(
+                    id: account.id,
+                    email: account.email,
+                    keychainData: exportedKeychain,
+                    cookiesData: cookiesData,
+                    ownedAppsCacheData: ownedCacheData
+                )
+            )
+        }
+
+        guard !entries.isEmpty else {
+            throw NSError(domain: "IPADownloader", code: -12, userInfo: [NSLocalizedDescriptionKey: "Không tìm thấy dữ liệu phiên đăng nhập hợp lệ."])
+        }
+
+        let payload = AccountBackupPayload(
+            version: 1,
+            createdAt: Date(),
+            deviceMac: (deviceMac?.isEmpty == false) ? deviceMac : nil,
+            accounts: entries
+        )
+
+        let backupEncoder = JSONEncoder()
+        backupEncoder.dateEncodingStrategy = .iso8601
+        let plainData = try backupEncoder.encode(payload)
+
+        var salt = Data(count: 16)
+        let saltStatus = salt.withUnsafeMutableBytes { buf in
+            SecRandomCopyBytes(kSecRandomDefault, 16, buf.baseAddress!)
+        }
+        guard saltStatus == errSecSuccess else {
+            throw NSError(domain: "IPADownloader", code: -13, userInfo: [NSLocalizedDescriptionKey: "Không thể tạo khóa mã hóa ngẫu nhiên."])
+        }
+
+        let key = Self.deriveBackupKey(password: password, salt: salt)
+        let sealed = try AES.GCM.seal(plainData, using: key)
+        guard let combined = sealed.combined else {
+            throw NSError(domain: "IPADownloader", code: -14, userInfo: [NSLocalizedDescriptionKey: "Không thể đóng gói dữ liệu mã hóa."])
+        }
+
+        var blob = Data(capacity: Self.backupMagicHeader.count + salt.count + combined.count)
+        blob.append(Self.backupMagicHeader)
+        blob.append(salt)
+        blob.append(combined)
+
+        let dateFormatter = DateFormatter()
+        dateFormatter.dateFormat = "yyyy-MM-dd_HHmm"
+        let fileName = "IPADownloader_Accounts_\(dateFormatter.string(from: Date())).ipadlbackup"
+        let exportDir = fm.temporaryDirectory.appendingPathComponent("backup_export", isDirectory: true)
+        try? fm.createDirectory(at: exportDir, withIntermediateDirectories: true)
+        let outputURL = exportDir.appendingPathComponent(fileName)
+        try? fm.removeItem(at: outputURL)
+        try blob.write(to: outputURL, options: .atomic)
+        return outputURL
+    }
+
+    func importAccountsBackup(from url: URL, password: String, syncDeviceIdentity: Bool = true) async throws -> Int {
+        guard let baseDirURL else {
+            throw NSError(domain: "IPADownloader", code: -1, userInfo: [NSLocalizedDescriptionKey: "Core not initialized"])
+        }
+        guard activeAttemptIDs.isEmpty else {
+            throw NSError(domain: "IPADownloader", code: -15, userInfo: [NSLocalizedDescriptionKey: "Vui lòng tạm dừng các lượt tải đang chạy trước khi nhập tài khoản."])
+        }
+        guard !password.isEmpty else {
+            throw NSError(domain: "IPADownloader", code: -16, userInfo: [NSLocalizedDescriptionKey: "Vui lòng nhập mật khẩu giải mã."])
+        }
+
+        let fm = FileManager.default
+        let hasScope = url.startAccessingSecurityScopedResource()
+        defer {
+            if hasScope {
+                url.stopAccessingSecurityScopedResource()
+            }
+        }
+
+        let blob = try Data(contentsOf: url)
+        let minSize = Self.backupMagicHeader.count + 16 + 28
+        guard blob.count > minSize,
+              blob.prefix(Self.backupMagicHeader.count) == Self.backupMagicHeader else {
+            throw NSError(domain: "IPADownloader", code: -17, userInfo: [NSLocalizedDescriptionKey: "File không phải bản sao lưu tài khoản IPA Downloader hợp lệ."])
+        }
+
+        let saltStart = Self.backupMagicHeader.count
+        let saltEnd = saltStart + 16
+        let salt = blob[saltStart..<saltEnd]
+        let combined = blob[saltEnd...]
+
+        let key = Self.deriveBackupKey(password: password, salt: Data(salt))
+        let plainData: Data
+        do {
+            let box = try AES.GCM.SealedBox(combined: combined)
+            plainData = try AES.GCM.open(box, using: key)
+        } catch {
+            throw NSError(domain: "IPADownloader", code: -18, userInfo: [NSLocalizedDescriptionKey: "Mật khẩu giải mã không đúng hoặc file sao lưu bị hỏng."])
+        }
+
+        let backupDecoder = JSONDecoder()
+        backupDecoder.dateDecodingStrategy = .iso8601
+        let payload = try backupDecoder.decode(AccountBackupPayload.self, from: plainData)
+        guard !payload.accounts.isEmpty else {
+            throw NSError(domain: "IPADownloader", code: -19, userInfo: [NSLocalizedDescriptionKey: "Bản sao lưu không chứa tài khoản nào."])
+        }
+
+        if let mac = payload.deviceMac?.trimmingCharacters(in: .whitespacesAndNewlines),
+           mac.count == 17,
+           (syncDeviceIdentity || accounts.isEmpty) {
+            let macURL = baseDirURL.appendingPathComponent("device_mac.txt")
+            try mac.write(to: macURL, atomically: true, encoding: .utf8)
+        }
+
+        var importedCount = 0
+        for entry in payload.accounts {
+            let safeID = Self.sanitizeAccountFolderID(entry.id)
+            guard !safeID.isEmpty, !entry.keychainData.isEmpty else { continue }
+
+            let accDir = baseDirURL
+                .appendingPathComponent("accounts", isDirectory: true)
+                .appendingPathComponent(safeID, isDirectory: true)
+            try fm.createDirectory(at: accDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+
+            let keychainURL = accDir.appendingPathComponent("keychain.json")
+            try entry.keychainData.write(to: keychainURL, options: .atomic)
+
+            if let cookiesData = entry.cookiesData {
+                let cookiesURL = accDir.appendingPathComponent("cookies.json")
+                try cookiesData.write(to: cookiesURL, options: .atomic)
+            }
+
+            if let ownedData = entry.ownedAppsCacheData,
+               let ownedURL = ownedAppsCacheURL(for: safeID),
+               !fm.fileExists(atPath: ownedURL.path) {
+                try? ownedData.write(to: ownedURL, options: .atomic)
+            }
+            importedCount += 1
+        }
+
+        var err: NSError?
+        guard let reinitialized = IpatoolbridgeNewClient(baseDirURL.path, &err) else {
+            throw err ?? NSError(domain: "IPADownloader", code: -1, userInfo: [NSLocalizedDescriptionKey: "Không thể nạp lại Go core sau khi nhập tài khoản."])
+        }
+        self.client = reinitialized
+        self.isRuntimePrepared = false
+        self.prepareTask = nil
+
+        await refreshAccounts()
+        Task {
+            await prepareRuntimeIfNeeded()
+        }
+        return importedCount
+    }
+
+    private static func sanitizeAccountFolderID(_ raw: String) -> String {
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_"))
+        let scalars = raw.unicodeScalars.filter { allowed.contains($0) }
+        return String(String.UnicodeScalarView(scalars))
+    }
+
+    private static func deriveBackupKey(password: String, salt: Data) -> SymmetricKey {
+        var digestInput = Data(password.utf8)
+        digestInput.append(salt)
+        var current = Data(SHA256.hash(data: digestInput))
+        for _ in 0..<10_000 {
+            var roundData = Data(capacity: current.count + salt.count)
+            roundData.append(current)
+            roundData.append(salt)
+            current = Data(SHA256.hash(data: roundData))
+        }
+        return HKDF<SHA256>.deriveKey(
+            inputKeyMaterial: SymmetricKey(data: current),
+            salt: salt,
+            info: Data("com.ipadl.account-backup.v1".utf8),
+            outputByteCount: 32
+        )
+    }
+
+    private static func stripPasswordsFromKeychainJSON(_ data: Data) -> Data {
+        guard var outer = (try? JSONSerialization.jsonObject(with: data)) as? [String: String] else {
+            return data
+        }
+        var modified = false
+        for (key, b64) in outer {
+            guard let innerData = Data(base64Encoded: b64),
+                  var innerDict = (try? JSONSerialization.jsonObject(with: innerData)) as? [String: Any] else {
+                continue
+            }
+            let passwordKeys = innerDict.keys.filter { $0.lowercased() == "password" }
+            guard !passwordKeys.isEmpty else { continue }
+            for pwKey in passwordKeys {
+                innerDict.removeValue(forKey: pwKey)
+            }
+            if let reencodedInner = try? JSONSerialization.data(withJSONObject: innerDict) {
+                outer[key] = reencodedInner.base64EncodedString()
+                modified = true
+            }
+        }
+        guard modified,
+              let updatedData = try? JSONSerialization.data(withJSONObject: outer, options: [.prettyPrinted]) else {
+            return data
+        }
+        return updatedData
     }
 
     // MARK: - Search & Lookup
@@ -403,6 +674,7 @@ final class IPAToolService: ObservableObject {
     // MARK: - Downloads
 
     static let uncategorizedAccountLabel = "Chưa phân loại"
+    static let importedAccountLabel = "Đã nhập từ máy"
 
     private static func sanitizeFolderName(_ raw: String) -> String {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -986,6 +1258,99 @@ final class IPAToolService: ObservableObject {
         guard destination != file.url else { return }
         try FileManager.default.moveItem(at: file.url, to: destination)
         refreshDownloadedFiles()
+    }
+
+    func importIPAFiles(from urls: [URL], autoInstallSingle: Bool = true) {
+        let fm = FileManager.default
+        let rootPath = downloadsDirectory.resolvingSymlinksInPath().standardizedFileURL.path
+        let targetDir = accountDownloadDirectory(for: Self.importedAccountLabel)
+        var importedURLs: [URL] = []
+        var skippedNonIPA = 0
+
+        for url in urls {
+            let hasScope = url.startAccessingSecurityScopedResource()
+            defer {
+                if hasScope {
+                    url.stopAccessingSecurityScopedResource()
+                }
+            }
+
+            guard url.pathExtension.lowercased() == "ipa" else {
+                skippedNonIPA += 1
+                continue
+            }
+
+            let sourceStandardized = url.resolvingSymlinksInPath().standardizedFileURL
+            if sourceStandardized.path.hasPrefix(rootPath + "/") {
+                importedURLs.append(sourceStandardized)
+                continue
+            }
+
+            let rawBaseName = sourceStandardized.deletingPathExtension().lastPathComponent
+            let safeBaseName = Self.sanitizeFolderName(rawBaseName)
+            var destination = targetDir.appendingPathComponent("\(safeBaseName).ipa")
+            var suffix = 2
+            while fm.fileExists(atPath: destination.path) {
+                destination = targetDir.appendingPathComponent("\(safeBaseName) (\(suffix)).ipa")
+                suffix += 1
+            }
+
+            do {
+                try fm.copyItem(at: url, to: destination)
+                importedURLs.append(destination.standardizedFileURL)
+            } catch {
+                DebugLogger.log("importIPAFiles copy error (\(url.lastPathComponent)): \(error.localizedDescription)")
+            }
+        }
+
+        refreshDownloadedFiles()
+
+        let matched = downloadedFiles.filter { file in
+            let stdPath = file.url.resolvingSymlinksInPath().standardizedFileURL.path
+            return importedURLs.contains { $0.path == stdPath }
+        }
+
+        if matched.isEmpty {
+            if skippedNonIPA > 0 {
+                showToast(
+                    kind: .info,
+                    icon: "exclamationmark.triangle.fill",
+                    title: "Vui lòng chọn file có đuôi .ipa"
+                )
+            }
+            return
+        }
+
+        if matched.count == 1, let single = matched.first {
+            showToast(
+                kind: .info,
+                icon: "checkmark.circle.fill",
+                title: "Đã nhập \(single.name)",
+                subtitle: "Lưu vào \(single.accountEmail)"
+            )
+            if autoInstallSingle {
+                pendingFileToInstall = single
+            }
+        } else {
+            showToast(
+                kind: .info,
+                icon: "checkmark.circle.fill",
+                title: "Đã nhập \(matched.count) file .ipa",
+                subtitle: "Lưu vào \(Self.importedAccountLabel)"
+            )
+        }
+    }
+
+    func openInFilesApp() {
+        let encodedPath = downloadsDirectory.path.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? downloadsDirectory.path
+        if let folderURL = URL(string: "shareddocuments://\(encodedPath)"),
+           UIApplication.shared.canOpenURL(folderURL) {
+            UIApplication.shared.open(folderURL)
+            return
+        }
+        if let rootURL = URL(string: "shareddocuments://") {
+            UIApplication.shared.open(rootURL)
+        }
     }
 
     // MARK: - Global Toast

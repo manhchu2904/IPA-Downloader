@@ -1,10 +1,33 @@
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
+
+private enum BackupSheetKind: Identifiable {
+    case export
+    case filePicker
+    case importPassword(URL)
+    case share(URL)
+
+    var id: String {
+        switch self {
+        case .export:
+            return "export"
+        case .filePicker:
+            return "filePicker"
+        case .importPassword(let url):
+            return "import:\(url.path)"
+        case .share(let url):
+            return "share:\(url.path)"
+        }
+    }
+}
 
 struct AccountsView: View {
     @EnvironmentObject private var service: IPAToolService
     @State private var showAddSheet = false
     @State private var showDebugLog = false
+    @State private var activeBackupSheet: BackupSheetKind?
+    @State private var queuedBackupSheet: BackupSheetKind?
     @State private var errorAlert: String?
     @State private var accountToRemove: AppleAccount?
     @AppStorage("otaUseLocalHTTPS") private var otaUseLocalHTTPS = false
@@ -36,6 +59,7 @@ struct AccountsView: View {
                         }
 
                         accountsSection
+                        backupSection
                         otaSettingsSection
                         aboutSection
                     }
@@ -62,9 +86,46 @@ struct AccountsView: View {
             .sheet(isPresented: $showDebugLog) {
                 DebugLogView()
             }
+            .sheet(item: $activeBackupSheet, onDismiss: {
+                if let next = queuedBackupSheet {
+                    queuedBackupSheet = nil
+                    activeBackupSheet = next
+                }
+            }) { sheet in
+                switch sheet {
+                case .export:
+                    ExportAccountsBackupSheet { url in
+                        queuedBackupSheet = .share(url)
+                    }
+                    .environmentObject(service)
+                case .filePicker:
+                    BackupDocumentPicker { url in
+                        queuedBackupSheet = .importPassword(url)
+                    }
+                case .importPassword(let url):
+                    ImportAccountsBackupSheet(fileURL: url)
+                        .environmentObject(service)
+                case .share(let url):
+                    BackupShareSheet(items: [url])
+                }
+            }
             .onAppear {
+                if let pendingURL = service.pendingBackupImportURL {
+                    service.pendingBackupImportURL = nil
+                    activeBackupSheet = .importPassword(pendingURL)
+                }
                 Task {
                     await service.refreshLocalCATrustState()
+                }
+            }
+            .onChange(of: service.pendingBackupImportURL) { pendingURL in
+                guard let pendingURL else { return }
+                service.pendingBackupImportURL = nil
+                if activeBackupSheet != nil {
+                    queuedBackupSheet = .importPassword(pendingURL)
+                    activeBackupSheet = nil
+                } else {
+                    activeBackupSheet = .importPassword(pendingURL)
                 }
             }
             .onReceive(NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)) { _ in
@@ -219,6 +280,87 @@ struct AccountsView: View {
             } label: {
                 Label("Đăng xuất", systemImage: "trash")
             }
+        }
+    }
+
+    private var backupSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            ModernSectionHeader(title: "Sao lưu & Chuyển thiết bị")
+
+            ModernCard(padding: 0, cornerRadius: 16) {
+                VStack(spacing: 0) {
+                    Button {
+                        if service.accounts.isEmpty {
+                            errorAlert = "Chưa có tài khoản Apple ID nào để xuất bản sao lưu."
+                        } else {
+                            activeBackupSheet = .export
+                        }
+                    } label: {
+                        HStack(spacing: 12) {
+                            ModernIconBadge(
+                                systemName: "square.and.arrow.up.on.square.fill",
+                                gradient: AppTheme.primaryGradient,
+                                size: 30,
+                                cornerRadius: 8
+                            )
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Xuất dữ liệu tài khoản")
+                                    .font(.subheadline)
+                                    .foregroundColor(.primary)
+                                Text(service.accounts.isEmpty
+                                     ? "Chưa có tài khoản để sao lưu"
+                                     : "Đóng gói \(service.accounts.count) tài khoản (.ipadlbackup)")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                            }
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.caption.weight(.semibold))
+                                .foregroundColor(.secondary.opacity(0.6))
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 11)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+
+                    Divider().padding(.leading, 56)
+
+                    Button {
+                        activeBackupSheet = .filePicker
+                    } label: {
+                        HStack(spacing: 12) {
+                            ModernIconBadge(
+                                systemName: "square.and.arrow.down.fill",
+                                gradient: AppTheme.emeraldGradient,
+                                size: 30,
+                                cornerRadius: 8
+                            )
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Nhập dữ liệu từ máy khác")
+                                    .font(.subheadline)
+                                    .foregroundColor(.primary)
+                                Text("Chọn file .ipadlbackup từ Tệp hoặc AirDrop")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                            }
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.caption.weight(.semibold))
+                                .foregroundColor(.secondary.opacity(0.6))
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 11)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            Text("Bản sao lưu .ipadlbackup được mã hóa bằng AES-256-GCM với mật khẩu bạn đặt, cho phép chuyển toàn bộ Apple ID đã đăng nhập sang iPhone/iPad khác mà không cần xác thực 2FA lại.")
+                .font(.caption)
+                .foregroundColor(.secondary)
+                .padding(.horizontal, 6)
         }
     }
 
@@ -723,4 +865,316 @@ private struct AddAccountSheet: View {
             }
         }
     }
+}
+
+private struct ExportAccountsBackupSheet: View {
+    @EnvironmentObject private var service: IPAToolService
+    @Environment(\.dismiss) private var dismiss
+
+    let onExported: (URL) -> Void
+
+    @State private var password = ""
+    @State private var confirmPassword = ""
+    @State private var includePasswords = true
+    @State private var errorMessage: String?
+
+    private var canExport: Bool {
+        password.count >= 4 && password == confirmPassword && !service.accounts.isEmpty
+    }
+
+    var body: some View {
+        NavigationView {
+            ZStack {
+                AppTheme.groupedBackground
+                    .ignoresSafeArea()
+
+                ScrollView {
+                    VStack(spacing: 16) {
+                        VStack(spacing: 10) {
+                            ModernIconBadge(
+                                systemName: "lock.doc.fill",
+                                gradient: AppTheme.primaryGradient,
+                                size: 58,
+                                cornerRadius: 16
+                            )
+                            Text("Sao lưu tài khoản được mã hóa")
+                                .font(.title3)
+                                .fontWeight(.bold)
+                            Text("Đặt mật khẩu bảo vệ cho file .ipadlbackup chứa \(service.accounts.count) Apple ID đã đăng nhập.")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                                .multilineTextAlignment(.center)
+                                .padding(.horizontal, 16)
+                        }
+                        .padding(.top, 8)
+
+                        ModernCard(padding: 0, cornerRadius: 16) {
+                            VStack(spacing: 0) {
+                                HStack(spacing: 10) {
+                                    Image(systemName: "key.fill")
+                                        .foregroundColor(.secondary)
+                                        .frame(width: 22)
+                                    SecureField("Mật khẩu mã hóa (tối thiểu 4 ký tự)", text: $password)
+                                        .font(.subheadline)
+                                }
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 13)
+
+                                Divider().padding(.leading, 46)
+
+                                HStack(spacing: 10) {
+                                    Image(systemName: "checkmark.shield.fill")
+                                        .foregroundColor(.secondary)
+                                        .frame(width: 22)
+                                    SecureField("Nhập lại mật khẩu", text: $confirmPassword)
+                                        .font(.subheadline)
+                                }
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 13)
+                            }
+                        }
+
+                        if !confirmPassword.isEmpty && password != confirmPassword {
+                            Text("Mật khẩu nhập lại chưa khớp.")
+                                .font(.caption)
+                                .foregroundColor(.orange)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.horizontal, 6)
+                        }
+
+                        ModernCard(padding: 14, cornerRadius: 16) {
+                            Toggle(isOn: $includePasswords) {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text("Kèm mật khẩu tự gia hạn phiên")
+                                        .font(.subheadline)
+                                        .fontWeight(.semibold)
+                                    Text(includePasswords
+                                         ? "Tự động làm mới token nếu phiên Apple hết hạn trên máy mới (an toàn trong file AES-256)."
+                                         : "Chỉ sao lưu token & cookie hiện tại, bỏ qua mật khẩu gốc.")
+                                        .font(.caption)
+                                        .foregroundColor(.secondary)
+                                }
+                            }
+                        }
+
+                        if let errorMessage {
+                            ModernCard(padding: 13, cornerRadius: 14) {
+                                HStack(spacing: 10) {
+                                    Image(systemName: "xmark.octagon.fill")
+                                        .foregroundColor(.red)
+                                    Text(errorMessage)
+                                        .foregroundColor(.red)
+                                        .font(.caption)
+                                    Spacer()
+                                }
+                            }
+                        }
+
+                        Button {
+                            do {
+                                let url = try service.exportAccountsBackup(
+                                    password: password,
+                                    includePasswords: includePasswords
+                                )
+                                dismiss()
+                                onExported(url)
+                            } catch {
+                                errorMessage = error.localizedDescription
+                            }
+                        } label: {
+                            HStack(spacing: 8) {
+                                Image(systemName: "square.and.arrow.up")
+                                Text("Tạo & Chia sẻ bản sao lưu")
+                            }
+                        }
+                        .buttonStyle(ModernPrimaryButtonStyle(isDisabled: !canExport))
+                        .disabled(!canExport)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 28)
+                }
+            }
+            .navigationTitle("Xuất tài khoản")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Hủy") { dismiss() }
+                }
+            }
+        }
+    }
+}
+
+private struct ImportAccountsBackupSheet: View {
+    @EnvironmentObject private var service: IPAToolService
+    @Environment(\.dismiss) private var dismiss
+
+    let fileURL: URL
+
+    @State private var password = ""
+    @State private var syncDeviceIdentity = true
+    @State private var isImporting = false
+    @State private var errorMessage: String?
+
+    var body: some View {
+        NavigationView {
+            ZStack {
+                AppTheme.groupedBackground
+                    .ignoresSafeArea()
+
+                ScrollView {
+                    VStack(spacing: 16) {
+                        VStack(spacing: 10) {
+                            ModernIconBadge(
+                                systemName: "person.badge.key.fill",
+                                gradient: AppTheme.emeraldGradient,
+                                size: 58,
+                                cornerRadius: 16
+                            )
+                            Text("Khôi phục dữ liệu tài khoản")
+                                .font(.title3)
+                                .fontWeight(.bold)
+                            Text(fileURL.lastPathComponent)
+                                .font(.caption.monospaced())
+                                .foregroundColor(.secondary)
+                                .lineLimit(2)
+                                .multilineTextAlignment(.center)
+                                .padding(.horizontal, 16)
+                        }
+                        .padding(.top, 8)
+
+                        ModernCard(padding: 0, cornerRadius: 16) {
+                            HStack(spacing: 10) {
+                                Image(systemName: "lock.open.fill")
+                                    .foregroundColor(.secondary)
+                                    .frame(width: 22)
+                                SecureField("Nhập mật khẩu giải mã", text: $password)
+                                    .font(.subheadline)
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 13)
+                        }
+
+                        ModernCard(padding: 14, cornerRadius: 16) {
+                            Toggle(isOn: $syncDeviceIdentity) {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text("Đồng bộ mã thiết bị ảo (khuyên dùng)")
+                                        .font(.subheadline)
+                                        .fontWeight(.semibold)
+                                    Text("Giữ nguyên FairPlay GUID từ máy cũ để dùng ngay token/cookie đã lưu mà không bị Apple hỏi lại 2FA.")
+                                        .font(.caption)
+                                        .foregroundColor(.secondary)
+                                }
+                            }
+                        }
+
+                        if let errorMessage {
+                            ModernCard(padding: 13, cornerRadius: 14) {
+                                HStack(spacing: 10) {
+                                    Image(systemName: "xmark.octagon.fill")
+                                        .foregroundColor(.red)
+                                    Text(errorMessage)
+                                        .foregroundColor(.red)
+                                        .font(.caption)
+                                    Spacer()
+                                }
+                            }
+                        }
+
+                        Button {
+                            performImport()
+                        } label: {
+                            if isImporting {
+                                HStack(spacing: 8) {
+                                    ProgressView()
+                                        .tint(.white)
+                                    Text("Đang giải mã & khôi phục...")
+                                }
+                            } else {
+                                HStack(spacing: 8) {
+                                    Image(systemName: "checkmark.circle.fill")
+                                    Text("Giải mã & Nhập tài khoản")
+                                }
+                            }
+                        }
+                        .buttonStyle(ModernPrimaryButtonStyle(gradient: AppTheme.emeraldGradient, tintColor: .green, isDisabled: password.isEmpty || isImporting))
+                        .disabled(password.isEmpty || isImporting)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 28)
+                }
+            }
+            .navigationTitle("Nhập tài khoản")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Hủy") { dismiss() }
+                }
+            }
+        }
+    }
+
+    private func performImport() {
+        isImporting = true
+        errorMessage = nil
+        Task {
+            defer { isImporting = false }
+            do {
+                let count = try await service.importAccountsBackup(
+                    from: fileURL,
+                    password: password,
+                    syncDeviceIdentity: syncDeviceIdentity
+                )
+                service.showToast(
+                    kind: .info,
+                    icon: "checkmark.circle.fill",
+                    title: "Đã khôi phục \(count) tài khoản Apple ID"
+                )
+                dismiss()
+            } catch {
+                errorMessage = error.localizedDescription
+            }
+        }
+    }
+}
+
+private struct BackupDocumentPicker: UIViewControllerRepresentable {
+    let onPick: (URL) -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onPick: onPick)
+    }
+
+    func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.item], asCopy: true)
+        picker.allowsMultipleSelection = false
+        picker.delegate = context.coordinator
+        return picker
+    }
+
+    func updateUIViewController(_ uiViewController: UIDocumentPickerViewController, context: Context) {}
+
+    final class Coordinator: NSObject, UIDocumentPickerDelegate {
+        let onPick: (URL) -> Void
+
+        init(onPick: @escaping (URL) -> Void) {
+            self.onPick = onPick
+        }
+
+        func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+            if let first = urls.first {
+                onPick(first)
+            }
+        }
+    }
+}
+
+private struct BackupShareSheet: UIViewControllerRepresentable {
+    let items: [Any]
+
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: items, applicationActivities: nil)
+    }
+
+    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
 }

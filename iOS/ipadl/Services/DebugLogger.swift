@@ -13,6 +13,9 @@ enum DebugLogger {
 
     static func start() {
         trimIfOversized()
+        if !FileManager.default.fileExists(atPath: logURL.path) {
+            FileManager.default.createFile(atPath: logURL.path, contents: nil)
+        }
         freopen(logURL.path, "a+", stderr)
         setvbuf(stderr, nil, _IONBF, 0)
         log("IPA Downloader launch (JIT=\(JITHelper.isJITEnabled()), flags=\(JITHelper.codeSigningFlagsHex()))")

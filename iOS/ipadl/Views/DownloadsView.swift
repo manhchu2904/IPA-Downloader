@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 
 struct DownloadsView: View {
     @EnvironmentObject private var service: IPAToolService
@@ -7,6 +8,7 @@ struct DownloadsView: View {
     var onOpenSearch: () -> Void = {}
 
     @State private var shareItems: IdentifiableShareItems?
+    @State private var showFileImporter: Bool = false
     @State private var selectedAccountFilter: String = "ALL"
     @State private var searchText: String = ""
     @State private var fileToRename: DownloadedIPA?
@@ -80,15 +82,40 @@ struct DownloadsView: View {
                         }
 
                         if service.downloadedFiles.isEmpty && service.activeDownloads.isEmpty {
-                            ModernEmptyState(
-                                icon: "arrow.down.doc.fill",
-                                title: "Chưa có file .ipa nào",
-                                subtitle: "Các gói .ipa tải từ App Store sẽ tự động phân loại theo từng tài khoản Apple ID để cài đặt trực tiếp hoặc chia sẻ.",
-                                gradient: AppTheme.primaryGradient,
-                                actionTitle: "Tìm ứng dụng ngay",
-                                actionIcon: "magnifyingglass",
-                                action: onOpenSearch
-                            )
+                            VStack(spacing: 12) {
+                                ModernEmptyState(
+                                    icon: "arrow.down.doc.fill",
+                                    title: "Chưa có file .ipa nào",
+                                    subtitle: "Các gói .ipa tải từ App Store sẽ tự động phân loại theo từng tài khoản Apple ID để cài đặt trực tiếp hoặc chia sẻ.",
+                                    gradient: AppTheme.primaryGradient,
+                                    actionTitle: "Tìm ứng dụng ngay",
+                                    actionIcon: "magnifyingglass",
+                                    action: onOpenSearch
+                                )
+
+                                Button {
+                                    showFileImporter = true
+                                } label: {
+                                    HStack(spacing: 8) {
+                                        Image(systemName: "folder.badge.plus")
+                                        Text("Duyệt & Nhập file .ipa từ máy")
+                                    }
+                                }
+                                .buttonStyle(ModernSecondaryButtonStyle())
+
+                                Button {
+                                    service.openInFilesApp()
+                                } label: {
+                                    HStack(spacing: 6) {
+                                        Image(systemName: "folder.fill")
+                                        Text("Mở thư mục trong ứng dụng Tệp")
+                                    }
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundColor(.secondary)
+                                    .padding(.top, 2)
+                                }
+                                .buttonStyle(.plain)
+                            }
                             .padding(.top, 16)
                         } else if !service.downloadedFiles.isEmpty && groupedAccountKeys.isEmpty {
                             ModernEmptyState(
@@ -126,6 +153,15 @@ struct DownloadsView: View {
             }
             .onAppear {
                 service.isBottomSelectionBarVisible = isSelectionMode
+                if let pending = service.pendingFileToInstall {
+                    fileToInstall = pending
+                    service.pendingFileToInstall = nil
+                }
+            }
+            .onChange(of: service.pendingFileToInstall) { pending in
+                guard let pending else { return }
+                fileToInstall = pending
+                service.pendingFileToInstall = nil
             }
             .onDisappear {
                 if isSelectionMode {
@@ -187,11 +223,22 @@ struct DownloadsView: View {
                         }
 
                         Button {
+                            showFileImporter = true
+                        } label: {
+                            Image(systemName: "folder.badge.plus")
+                        }
+
+                        Button {
                             service.refreshDownloadedFiles()
                         } label: {
                             Image(systemName: "arrow.clockwise")
                         }
                     }
+                }
+            }
+            .sheet(isPresented: $showFileImporter) {
+                IPADocumentPicker { urls in
+                    service.importIPAFiles(from: urls, autoInstallSingle: true)
                 }
             }
             .sheet(item: $shareItems) { item in
@@ -318,6 +365,46 @@ struct DownloadsView: View {
                         }
                     }
                     .liquidGlassScrollUnclipped()
+                }
+
+                HStack(spacing: 8) {
+                    Button {
+                        showFileImporter = true
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "folder.badge.plus")
+                                .font(.caption.weight(.semibold))
+                            Text("Nhập file .ipa từ máy")
+                                .font(.caption.weight(.semibold))
+                                .lineLimit(1)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 8)
+                        .background(Color.accentColor.opacity(0.12))
+                        .foregroundColor(.accentColor)
+                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        service.openInFilesApp()
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "folder.fill")
+                                .font(.caption.weight(.semibold))
+                            Text("Mở thư mục trong Tệp")
+                                .font(.caption.weight(.semibold))
+                                .lineLimit(1)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 8)
+                        .background(AppTheme.subtleSurface)
+                        .foregroundColor(.primary)
+                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
                 }
             }
         }
@@ -1197,6 +1284,35 @@ private struct IPAInstallerSheet: View {
             UIApplication.shared.open(url, options: [:]) { success in
                 DebugLogger.log("OTA open ITMS result: \(success)")
             }
+        }
+    }
+}
+
+private struct IPADocumentPicker: UIViewControllerRepresentable {
+    let onPick: ([URL]) -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onPick: onPick)
+    }
+
+    func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.item], asCopy: true)
+        picker.allowsMultipleSelection = true
+        picker.delegate = context.coordinator
+        return picker
+    }
+
+    func updateUIViewController(_ uiViewController: UIDocumentPickerViewController, context: Context) {}
+
+    final class Coordinator: NSObject, UIDocumentPickerDelegate {
+        let onPick: ([URL]) -> Void
+
+        init(onPick: @escaping ([URL]) -> Void) {
+            self.onPick = onPick
+        }
+
+        func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+            onPick(urls)
         }
     }
 }

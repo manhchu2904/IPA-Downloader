@@ -8,24 +8,25 @@ on:
       - "LICENSE"
   workflow_dispatch:
     inputs:
-      configuration:
-        description: "Build configuration (Release or Debug)"
+      output_format:
+        description: "Output format (.ipa, .app, or both)"
         required: true
-        default: "Release"
+        default: "ipa"
         type: choice
         options:
-          - Release
-          - Debug
+          - ipa
+          - app
+          - both
 
 permissions:
   contents: read
 
 jobs:
   nightly-ios:
-    name: Build Nightly IPA
+    name: Build Nightly (${{ inputs.output_format || 'ipa' }})
     runs-on: macos-26
     env:
-      BUILD_CONFIG: ${{ inputs.configuration || 'Release' }}
+      OUTPUT_FORMAT: ${{ inputs.output_format || 'ipa' }}
       HOMEBREW_NO_AUTO_UPDATE: "1"
       HOMEBREW_NO_INSTALL_CLEANUP: "1"
       HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
@@ -74,7 +75,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: iOS/Frameworks/libunicorn.a
-          key: unicorn-2.1.4-${{ runner.os }}-${{ runner.arch }}-${{ env.BUILD_CONFIG }}-${{ hashFiles('scripts/patches/unicorn-ios.patch') }}
+          key: unicorn-2.1.4-${{ runner.os }}-${{ runner.arch }}-Release-${{ hashFiles('scripts/patches/unicorn-ios.patch') }}
 
       - name: Install build tools (cmake, xcodegen, gomobile)
         run: |
@@ -96,28 +97,24 @@ jobs:
             gomobile init
           fi
 
-      - name: Build libunicorn.a and Ipatoolbridge.xcframework (${{ env.BUILD_CONFIG }})
+      - name: Build libunicorn.a and Ipatoolbridge.xcframework (Release)
         env:
           USE_CACHED_UNICORN: "1"
         run: |
           chmod +x scripts/build-xcframework.sh
-          if [ "$BUILD_CONFIG" = "Debug" ]; then
-            ./scripts/build-xcframework.sh --debug
-          else
-            ./scripts/build-xcframework.sh
-          fi
+          ./scripts/build-xcframework.sh
 
       - name: Generate Xcode project
         working-directory: iOS
         run: xcodegen generate
 
-      - name: Build unsigned iOS app (${{ env.BUILD_CONFIG }}, arm64)
+      - name: Build unsigned iOS app (Release, arm64)
         working-directory: iOS
         run: |
           xcodebuild \
             -project ipadl.xcodeproj \
             -scheme ipadl \
-            -configuration "$BUILD_CONFIG" \
+            -configuration Release \
             -sdk iphoneos \
             -arch arm64 \
             -derivedDataPath build \
@@ -128,19 +125,35 @@ jobs:
             CODE_SIGNING_ALLOWED=NO \
             clean build
 
-      - name: Package Nightly IPA
+      - name: Package Nightly artifacts (${{ env.OUTPUT_FORMAT }})
         working-directory: iOS
         run: |
-          APP_PATH="build/Build/Products/${BUILD_CONFIG}-iphoneos/ipadl.app"
+          APP_PATH="build/Build/Products/Release-iphoneos/ipadl.app"
           codesign --force --sign - --entitlements ipadl/ipadl.entitlements --timestamp=none "$APP_PATH"
-          mkdir -p dist/Payload
-          cp -R "$APP_PATH" dist/Payload/
-          cd dist
-          zip -r "../IPADownloader-Nightly-${{ steps.version.outputs.short_sha }}-${BUILD_CONFIG}.ipa" Payload
+
+          if [ "$OUTPUT_FORMAT" = "ipa" ] || [ "$OUTPUT_FORMAT" = "both" ]; then
+            mkdir -p dist/Payload
+            cp -R "$APP_PATH" dist/Payload/
+            (cd dist && zip -r "../IPADownloader-Nightly-${{ steps.version.outputs.short_sha }}.ipa" Payload)
+          fi
+
+          if [ "$OUTPUT_FORMAT" = "app" ] || [ "$OUTPUT_FORMAT" = "both" ]; then
+            mkdir -p dist/app
+            cp -R "$APP_PATH" dist/app/
+          fi
 
       - name: Upload Nightly IPA artifact
+        if: env.OUTPUT_FORMAT == 'ipa' || env.OUTPUT_FORMAT == 'both'
         uses: actions/upload-artifact@v6
         with:
-          name: IPADownloader-Nightly-${{ steps.version.outputs.short_sha }}-${{ env.BUILD_CONFIG }}-IPA
-          path: iOS/IPADownloader-Nightly-${{ steps.version.outputs.short_sha }}-${{ env.BUILD_CONFIG }}.ipa
+          name: IPADownloader-Nightly-${{ steps.version.outputs.short_sha }}-IPA
+          path: iOS/IPADownloader-Nightly-${{ steps.version.outputs.short_sha }}.ipa
+          retention-days: 14
+
+      - name: Upload Nightly APP artifact
+        if: env.OUTPUT_FORMAT == 'app' || env.OUTPUT_FORMAT == 'both'
+        uses: actions/upload-artifact@v6
+        with:
+          name: IPADownloader-Nightly-${{ steps.version.outputs.short_sha }}-APP
+          path: iOS/dist/app
           retention-days: 14

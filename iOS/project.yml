@@ -14,6 +14,7 @@ targets:
       - path: ipadl
         excludes:
           - "*.entitlements"
+          - "Info.plist"
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.ipadl.app
@@ -24,6 +25,8 @@ targets:
         ENABLE_BITCODE: NO
         CODE_SIGNING_ALLOWED: NO
         CODE_SIGNING_REQUIRED: NO
+        INFOPLIST_KEY_UIFileSharingEnabled: YES
+        INFOPLIST_KEY_LSSupportsOpeningDocumentsInPlace: YES
         OTHER_LDFLAGS:
           - "$(inherited)"
           - "-ObjC"
