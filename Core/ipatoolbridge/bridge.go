@@ -20,12 +20,14 @@ import (
 // Client is the gomobile-exported entrypoint used by SwiftUI.
 // All methods accept/return simple primitives or JSON strings for clean bridging.
 type Client struct {
-	mu           sync.Mutex
-	baseDir      string
-	os           operatingsystem.OperatingSystem
-	machine      *iosMachine
-	stores       map[string]appstore.AppStore
-	activeCancels map[string]context.CancelFunc
+	mu              sync.Mutex
+	baseDir         string
+	os              operatingsystem.OperatingSystem
+	machine         *iosMachine
+	stores          map[string]appstore.AppStore
+	activeCancels   map[string]context.CancelFunc
+	pausedDownloads map[string]bool
+	activeFileDone  map[string]chan struct{}
 }
 
 // AccountDTO is serialized to JSON for Swift.
@@ -56,11 +58,13 @@ func NewClient(baseDir string) (*Client, error) {
 	}
 
 	return &Client{
-		baseDir:       baseDir,
-		os:            operatingsystem.New(),
-		machine:       newIOSMachine(baseDir),
-		stores:        make(map[string]appstore.AppStore),
-		activeCancels: make(map[string]context.CancelFunc),
+		baseDir:         baseDir,
+		os:              operatingsystem.New(),
+		machine:         newIOSMachine(baseDir),
+		stores:          make(map[string]appstore.AppStore),
+		activeCancels:   make(map[string]context.CancelFunc),
+		pausedDownloads: make(map[string]bool),
+		activeFileDone:  make(map[string]chan struct{}),
 	}, nil
 }
 
@@ -105,7 +109,29 @@ func configureSandboxEnvironment(baseDir string) error {
 
 // Prepare loads the compiled Store runtime profile and downloads/caches Apple's SAP assets.
 func (c *Client) Prepare() error {
-	return appstore.Prepare(context.Background())
+	if err := appstore.Prepare(context.Background()); err != nil {
+		return err
+	}
+	go c.prewarmSignedInStores()
+	return nil
+}
+
+func (c *Client) prewarmSignedInStores() {
+	entries, err := os.ReadDir(filepath.Join(c.baseDir, "accounts"))
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		st, acc, err := c.loadAccount(entry.Name())
+		if err != nil || acc.Email == "" {
+			continue
+		}
+		_, _ = st.Bag(appstore.BagInput{})
+		return
+	}
 }
 
 func accountIDFromEmail(email string) string {
@@ -285,6 +311,10 @@ func (c *Client) Login(email, password, authCode string) (string, error) {
 		}
 		return "", err
 	}
+
+	go func() {
+		_, _ = st.Bag(appstore.BagInput{})
+	}()
 
 	dto := toAccountDTO(id, out.Account)
 	resp := LoginResponseDTO{

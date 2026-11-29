@@ -16,9 +16,6 @@ struct AppDetailView: View {
     @State private var showManualVersionAlert = false
     @State private var manualVersionIdInput: String = ""
     @State private var errorMessage: String?
-    @State private var toastMessage: String?
-    @State private var toastIsDownload = false
-    @State private var toastDismissTask: Task<Void, Never>?
 
     private var activeAccountEmail: String {
         service.selectedAccount?.email ?? "Chưa chọn tài khoản"
@@ -58,33 +55,13 @@ struct AppDetailView: View {
                 .padding(.top, 12)
                 .padding(.bottom, 84)
             }
-
-            if let toastMessage {
-                ModernFloatingToast(
-                    icon: toastIsDownload ? "arrow.down.circle.fill" : "checkmark.circle.fill",
-                    title: toastMessage,
-                    subtitle: toastIsDownload ? "Lưu vào thư mục \(activeAccountEmail)" : nil,
-                    actionTitle: toastIsDownload ? "Xem" : nil,
-                    action: toastIsDownload ? {
-                        withAnimation(.easeOut(duration: 0.2)) {
-                            self.toastMessage = nil
-                        }
-                        onOpenDownloads()
-                    } : nil
-                )
-                .transition(.move(edge: .bottom).combined(with: .opacity))
-            }
         }
-        .animation(.spring(response: 0.32, dampingFraction: 0.85), value: toastMessage != nil)
         .navigationTitle(app.name)
         .navigationBarTitleDisplayMode(.inline)
         .task {
             if versionHistory == nil && !isLoadingVersions {
                 loadVersions()
             }
-        }
-        .onDisappear {
-            toastDismissTask?.cancel()
         }
         .alert("Nhập External Version ID", isPresented: $showManualVersionAlert) {
             TextField("Ví dụ: 871234567", text: $manualVersionIdInput)
@@ -119,21 +96,40 @@ struct AppDetailView: View {
                                 .lineLimit(2)
                         }
 
-                        LiquidGlassGroup(spacing: 6) {
+                        VStack(alignment: .leading, spacing: 6) {
                             HStack(spacing: 6) {
-                                ModernStatusPill(text: "v\(app.version)", color: .accentColor, icon: "tag.fill")
+                                if !app.version.isEmpty {
+                                    ModernStatusPill(text: "v\(app.version)", color: .accentColor, icon: "tag.fill")
+                                        .fixedSize(horizontal: true, vertical: false)
+                                }
                                 ModernStatusPill(
                                     text: app.price <= 0 ? "Miễn phí" : app.formattedPrice,
                                     color: app.price <= 0 ? .green : .orange,
                                     icon: app.price <= 0 ? "checkmark" : "cart.fill"
                                 )
                                 .fixedSize(horizontal: true, vertical: false)
+                            }
+
+                            let platformTitle = platform == "ipad" ? "iPad" : "iPhone"
+                            let platformAndOSText = app.minimumOSLabel.map { "\(platformTitle) • \($0)" } ?? platformTitle
+
+                            HStack(spacing: 6) {
                                 ModernStatusPill(
-                                    text: platform == "ipad" ? "iPad" : "iPhone",
+                                    text: platformAndOSText,
                                     color: .secondary,
                                     icon: platform == "ipad" ? "ipad" : "iphone"
                                 )
                                 .fixedSize(horizontal: true, vertical: false)
+
+                                if let sizeText = app.formattedFileSize {
+                                    ModernStatusPill(text: sizeText, color: .secondary, icon: "internaldrive.fill")
+                                        .fixedSize(horizontal: true, vertical: false)
+                                }
+                            }
+
+                            if app.isRemovedFromStore {
+                                ModernStatusPill(text: "Đã gỡ khỏi Store", color: .orange, icon: "archivebox.fill")
+                                    .fixedSize(horizontal: true, vertical: false)
                             }
                         }
                         .padding(.top, 2)
@@ -142,14 +138,34 @@ struct AppDetailView: View {
                     Spacer(minLength: 0)
                 }
 
+                if app.isRemovedFromStore {
+                    HStack(spacing: 8) {
+                        Image(systemName: "info.circle.fill")
+                            .font(.caption)
+                            .foregroundColor(.orange)
+                        Text("Ứng dụng đã bị gỡ khỏi App Store công khai nhưng vẫn có thể tải lại nếu tài khoản của bạn từng sở hữu.")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                        Spacer()
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 9)
+                    .background(Color.orange.opacity(0.10))
+                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                }
+
                 LiquidGlassGroup(spacing: 10) {
                     VStack(spacing: 10) {
                         Button {
-                            triggerDownload(externalVersionId: "", versionLabel: app.version)
+                            let label = app.version.isEmpty ? "Latest" : app.version
+                            let latestVid = versionHistory?.latestVersionId ?? ""
+                            triggerDownload(externalVersionId: latestVid, versionLabel: label)
                         } label: {
                             HStack(spacing: 8) {
                                 Image(systemName: "arrow.down.circle.fill")
-                                Text("Tải phiên bản mới nhất (v\(app.version))")
+                                Text(app.version.isEmpty
+                                     ? "Tải phiên bản mới nhất"
+                                     : "Tải phiên bản mới nhất (v\(app.version))")
                                     .lineLimit(1)
                                     .truncationMode(.tail)
                             }
@@ -181,6 +197,14 @@ struct AppDetailView: View {
                     copyableInfoRow(icon: "shippingbox.fill", gradient: AppTheme.primaryGradient, title: "Bundle ID", value: app.bundleId)
                     Divider().padding(.leading, 54)
                     copyableInfoRow(icon: "number", gradient: AppTheme.purpleGradient, title: "App ID", value: String(app.id))
+                    if let sizeText = app.formattedFileSize {
+                        Divider().padding(.leading, 54)
+                        staticInfoRow(icon: "internaldrive.fill", gradient: AppTheme.slateGradient, title: "Dung lượng", value: sizeText)
+                    }
+                    if let minOS = app.minimumOsVersion?.trimmingCharacters(in: .whitespacesAndNewlines), !minOS.isEmpty {
+                        Divider().padding(.leading, 54)
+                        staticInfoRow(icon: "iphone", gradient: AppTheme.amberGradient, title: "Yêu cầu iOS", value: "iOS \(minOS) trở lên")
+                    }
                     Divider().padding(.leading, 54)
 
                     HStack(spacing: 12) {
@@ -235,10 +259,31 @@ struct AppDetailView: View {
         }
     }
 
+    private func staticInfoRow(icon: String, gradient: LinearGradient, title: String, value: String) -> some View {
+        HStack(spacing: 12) {
+            ModernIconBadge(systemName: icon, gradient: gradient, size: 30, cornerRadius: 8)
+            Text(title)
+                .font(.subheadline)
+                .foregroundColor(.secondary)
+            Spacer(minLength: 10)
+            Text(value)
+                .font(.subheadline)
+                .foregroundColor(.primary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 11)
+    }
+
     private func copyableInfoRow(icon: String, gradient: LinearGradient, title: String, value: String) -> some View {
         Button {
             UIPasteboard.general.string = value
-            showToast(title: "Đã sao chép \(title)", isDownload: false)
+            service.showToast(
+                kind: .info,
+                icon: "checkmark.circle.fill",
+                title: "Đã sao chép \(title)"
+            )
         } label: {
             HStack(spacing: 12) {
                 ModernIconBadge(systemName: icon, gradient: gradient, size: 30, cornerRadius: 8)
@@ -471,14 +516,22 @@ struct AppDetailView: View {
             }
             Button {
                 UIPasteboard.general.string = vid
-                showToast(title: "Đã sao chép Version ID", isDownload: false)
+                service.showToast(
+                    kind: .info,
+                    icon: "checkmark.circle.fill",
+                    title: "Đã sao chép Version ID"
+                )
             } label: {
                 Label("Sao chép Version ID (\(vid))", systemImage: "doc.on.doc")
             }
             if let displayVer, !displayVer.isEmpty {
                 Button {
                     UIPasteboard.general.string = "v\(displayVer) (\(vid))"
-                    showToast(title: "Đã sao chép v\(displayVer)", isDownload: false)
+                    service.showToast(
+                        kind: .info,
+                        icon: "checkmark.circle.fill",
+                        title: "Đã sao chép v\(displayVer)"
+                    )
                 } label: {
                     Label("Sao chép v\(displayVer)", systemImage: "tag")
                 }
@@ -488,20 +541,13 @@ struct AppDetailView: View {
 
     private func triggerDownload(externalVersionId: String, versionLabel: String) {
         service.startDownload(app: app, externalVersionId: externalVersionId, versionLabel: versionLabel, platform: platform)
-        showToast(title: "Đang tải \(app.name) v\(versionLabel)", isDownload: true)
-    }
-
-    private func showToast(title: String, isDownload: Bool) {
-        toastDismissTask?.cancel()
-        toastIsDownload = isDownload
-        toastMessage = title
-        toastDismissTask = Task {
-            try? await Task.sleep(nanoseconds: 3_500_000_000)
-            guard !Task.isCancelled else { return }
-            await MainActor.run {
-                toastMessage = nil
-            }
-        }
+        service.showToast(
+            kind: .download(accountEmail: activeAccountEmail),
+            icon: "arrow.down.circle.fill",
+            title: "Đang tải \(app.name) v\(versionLabel)",
+            subtitle: "Lưu vào thư mục \(activeAccountEmail)",
+            actionTitle: "Xem"
+        )
     }
 
     private func formattedDate(_ isoString: String?) -> String? {

@@ -6,7 +6,7 @@ struct DownloadsView: View {
 
     var onOpenSearch: () -> Void = {}
 
-    @State private var shareURL: URL?
+    @State private var shareItems: IdentifiableShareItems?
     @State private var selectedAccountFilter: String = "ALL"
     @State private var searchText: String = ""
     @State private var fileToRename: DownloadedIPA?
@@ -14,6 +14,9 @@ struct DownloadsView: View {
     @State private var renameError: String?
     @State private var confirmDeleteAccount: String?
     @State private var fileToInstall: DownloadedIPA?
+    @State private var isSelectionMode: Bool = false
+    @State private var selectedFileIDs: Set<URL> = []
+    @State private var confirmDeleteSelected: Bool = false
 
     private var availableAccountGroups: [String] {
         let emails = Set(service.downloadedFiles.map { $0.accountEmail })
@@ -48,21 +51,26 @@ struct DownloadsView: View {
         filteredFiles.reduce(0) { $0 + $1.size }
     }
 
+    private var selectedFiles: [DownloadedIPA] {
+        filteredFiles.filter { selectedFileIDs.contains($0.id) }
+    }
+
+    private var selectedStorageBytes: Int64 {
+        selectedFiles.reduce(0) { $0 + $1.size }
+    }
+
+    private var allFilteredSelected: Bool {
+        !filteredFiles.isEmpty && filteredFiles.allSatisfy { selectedFileIDs.contains($0.id) }
+    }
+
     var body: some View {
         NavigationView {
-            ZStack {
+            ZStack(alignment: .bottom) {
                 AppTheme.groupedBackground
                     .ignoresSafeArea()
 
                 ScrollView {
                     VStack(spacing: 16) {
-                        LiquidGlassGroup(spacing: 8) {
-                            ModernSearchBar(
-                                text: $searchText,
-                                prompt: "Tìm kiếm file .ipa hoặc Apple ID..."
-                            )
-                        }
-
                         if !service.activeDownloads.isEmpty {
                             activeDownloadsSection
                         }
@@ -99,45 +107,95 @@ struct DownloadsView: View {
                     }
                     .padding(.horizontal, 16)
                     .padding(.top, 4)
-                    .padding(.bottom, 28)
+                    .padding(.bottom, isSelectionMode ? 96 : 28)
+                }
+
+                if isSelectionMode {
+                    selectionActionBar
+                        .zIndex(5)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
             }
+            .animation(.spring(response: 0.32, dampingFraction: 0.85), value: isSelectionMode)
             .navigationTitle("Tải xuống")
+            .onChange(of: isSelectionMode) { active in
+                service.isBottomSelectionBarVisible = active
+                if active {
+                    service.dismissToast()
+                }
+            }
+            .onAppear {
+                service.isBottomSelectionBarVisible = isSelectionMode
+            }
+            .onDisappear {
+                if isSelectionMode {
+                    service.isBottomSelectionBarVisible = false
+                }
+            }
+            .searchable(
+                text: $searchText,
+                placement: .navigationBarDrawer(displayMode: .always),
+                prompt: "Tìm kiếm file .ipa hoặc Apple ID..."
+            )
+            .autocapitalization(.none)
+            .disableAutocorrection(true)
             .toolbar {
+                ToolbarItemGroup(placement: .navigationBarLeading) {
+                    if isSelectionMode && !filteredFiles.isEmpty {
+                        Button(allFilteredSelected ? "Bỏ chọn" : "Chọn tất cả") {
+                            if allFilteredSelected {
+                                selectedFileIDs.removeAll()
+                            } else {
+                                selectedFileIDs = Set(filteredFiles.map(\.id))
+                            }
+                        }
+                    }
+                }
+
                 ToolbarItemGroup(placement: .navigationBarTrailing) {
                     if !service.downloadedFiles.isEmpty {
-                        Menu {
-                            if selectedAccountFilter != "ALL" {
-                                Button(role: .destructive) {
-                                    confirmDeleteAccount = selectedAccountFilter
-                                } label: {
-                                    Label("Xóa tất cả IPA của \(selectedAccountFilter)", systemImage: "trash")
+                        Button(isSelectionMode ? "Xong" : "Chọn") {
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                isSelectionMode.toggle()
+                                if !isSelectionMode {
+                                    selectedFileIDs.removeAll()
                                 }
                             }
-                            ForEach(availableAccountGroups, id: \.self) { email in
-                                Button(role: .destructive) {
-                                    confirmDeleteAccount = email
-                                } label: {
-                                    Label("Xóa nhóm: \(email)", systemImage: "folder.badge.minus")
-                                }
-                            }
-                        } label: {
-                            Image(systemName: "ellipsis.circle")
                         }
                     }
 
-                    Button {
-                        service.refreshDownloadedFiles()
-                    } label: {
-                        Image(systemName: "arrow.clockwise")
+                    if !isSelectionMode {
+                        if !service.downloadedFiles.isEmpty {
+                            Menu {
+                                if selectedAccountFilter != "ALL" {
+                                    Button(role: .destructive) {
+                                        confirmDeleteAccount = selectedAccountFilter
+                                    } label: {
+                                        Label("Xóa tất cả IPA của \(selectedAccountFilter)", systemImage: "trash")
+                                    }
+                                }
+                                ForEach(availableAccountGroups, id: \.self) { email in
+                                    Button(role: .destructive) {
+                                        confirmDeleteAccount = email
+                                    } label: {
+                                        Label("Xóa nhóm: \(email)", systemImage: "folder.badge.minus")
+                                    }
+                                }
+                            } label: {
+                                Image(systemName: "ellipsis.circle")
+                            }
+                        }
+
+                        Button {
+                            service.refreshDownloadedFiles()
+                        } label: {
+                            Image(systemName: "arrow.clockwise")
+                        }
                     }
                 }
             }
-            .sheet(item: Binding(
-                get: { shareURL.map { IdentifiableURL(url: $0) } },
-                set: { shareURL = $0?.url }
-            )) { item in
-                ShareSheet(activityItems: [item.url])
+            .sheet(item: $shareItems) { item in
+                ShareSheet(activityItems: item.urls)
             }
             .sheet(item: $fileToInstall) { file in
                 IPAInstallerSheet(file: file)
@@ -182,6 +240,17 @@ struct DownloadsView: View {
                 }
             } message: {
                 Text("Bạn có chắc muốn xóa toàn bộ file .ipa đã tải bằng tài khoản \(confirmDeleteAccount ?? "")?")
+            }
+            .alert("Xóa \(selectedFiles.count) file đã chọn?", isPresented: $confirmDeleteSelected) {
+                Button("Xóa", role: .destructive) {
+                    let targets = selectedFiles
+                    service.deleteDownloadedFilesWithUndo(targets)
+                    selectedFileIDs.removeAll()
+                    isSelectionMode = false
+                }
+                Button("Hủy", role: .cancel) {}
+            } message: {
+                Text("Các file đã xóa có thể hoàn tác trong 5 giây.")
             }
             .alert("Lỗi", isPresented: Binding(
                 get: { renameError != nil },
@@ -244,8 +313,11 @@ struct DownloadsView: View {
                                     }
                                 }
                             }
+                            .padding(.vertical, 6)
+                            .padding(.horizontal, 2)
                         }
                     }
+                    .liquidGlassScrollUnclipped()
                 }
             }
         }
@@ -266,10 +338,24 @@ struct DownloadsView: View {
     }
 
     private var activeDownloadsSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
+        let runningCount = service.activeDownloads.filter { $0.isRunning }.count
+        let pausedCount = service.activeDownloads.filter { $0.isPaused }.count
+
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 10) {
                 ModernSectionHeader(title: "Tiến trình tải (\(service.activeDownloads.count))")
-                if service.activeDownloads.contains(where: { $0.isCompleted || $0.errorMessage != nil }) {
+                if runningCount >= 2 {
+                    Button("Tạm dừng tất cả") {
+                        service.pauseAllDownloads()
+                    }
+                    .font(.caption.weight(.semibold))
+                } else if pausedCount >= 2 && runningCount == 0 {
+                    Button("Tiếp tục tất cả") {
+                        service.resumeAllDownloads()
+                    }
+                    .font(.caption.weight(.semibold))
+                }
+                if service.activeDownloads.contains(where: { $0.isCompleted || $0.isFailed }) {
                     Button("Xóa mục xong") {
                         withAnimation(.easeInOut(duration: 0.2)) {
                             service.clearCompletedDownloads()
@@ -277,22 +363,6 @@ struct DownloadsView: View {
                     }
                     .font(.caption.weight(.semibold))
                 }
-            }
-
-            if service.hasActiveDownloads {
-                HStack(spacing: 8) {
-                    Image(systemName: "bolt.shield.fill")
-                        .font(.caption)
-                        .foregroundColor(.green)
-                    Text("Giữ tải ngầm đang bật — có thể thoát app hoặc khóa màn hình.")
-                        .font(.caption)
-                        .foregroundColor(.green)
-                    Spacer()
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
-                .background(Color.green.opacity(0.10))
-                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
             }
 
             ForEach(service.activeDownloads) { item in
@@ -307,12 +377,16 @@ struct DownloadsView: View {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 10) {
                     ModernIconBadge(
-                        systemName: item.errorMessage != nil
+                        systemName: item.isFailed
                             ? "exclamationmark.triangle.fill"
-                            : (item.isCompleted ? "checkmark.circle.fill" : "arrow.down.circle.fill"),
-                        gradient: item.errorMessage != nil
+                            : (item.isCompleted
+                                ? "checkmark.circle.fill"
+                                : (item.isPaused ? "pause.circle.fill" : "arrow.down.circle.fill")),
+                        gradient: item.isFailed
                             ? AppTheme.coralGradient
-                            : (item.isCompleted ? AppTheme.emeraldGradient : AppTheme.primaryGradient),
+                            : (item.isCompleted
+                                ? AppTheme.emeraldGradient
+                                : (item.isPaused ? AppTheme.amberGradient : AppTheme.primaryGradient)),
                         size: 34,
                         cornerRadius: 10
                     )
@@ -338,16 +412,98 @@ struct DownloadsView: View {
 
                     Spacer(minLength: 6)
 
-                    if item.errorMessage == nil && !item.isCompleted {
-                        Button("Hủy", role: .destructive) {
-                            service.cancelDownload(id: item.id)
+                    if item.isRunning {
+                        HStack(spacing: 6) {
+                            if item.state != .patching {
+                                Button {
+                                    service.pauseDownload(id: item.id)
+                                } label: {
+                                    Image(systemName: "pause.fill")
+                                        .font(.caption.weight(.bold))
+                                        .foregroundColor(.orange)
+                                        .frame(width: 28, height: 28)
+                                        .background(Color.orange.opacity(0.14))
+                                        .clipShape(Circle())
+                                }
+                                .buttonStyle(.plain)
+                            }
+
+                            Button {
+                                service.cancelDownload(id: item.id)
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.caption.weight(.bold))
+                                    .foregroundColor(.red)
+                                    .frame(width: 28, height: 28)
+                                    .background(Color.red.opacity(0.12))
+                                    .clipShape(Circle())
+                            }
+                            .buttonStyle(.plain)
                         }
-                        .font(.caption.weight(.semibold))
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                        .background(Color.red.opacity(0.12))
-                        .foregroundColor(.red)
-                        .clipShape(Capsule())
+                    } else if item.isPaused {
+                        HStack(spacing: 6) {
+                            Button {
+                                service.resumeDownload(id: item.id)
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "play.fill")
+                                        .font(.caption2.weight(.bold))
+                                    Text("Tiếp tục")
+                                        .font(.caption.weight(.semibold))
+                                }
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(Color.accentColor.opacity(0.14))
+                                .foregroundColor(.accentColor)
+                                .clipShape(Capsule())
+                            }
+                            .buttonStyle(.plain)
+
+                            Button {
+                                service.cancelDownload(id: item.id)
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.caption.weight(.bold))
+                                    .foregroundColor(.red)
+                                    .frame(width: 28, height: 28)
+                                    .background(Color.red.opacity(0.12))
+                                    .clipShape(Circle())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    } else if item.isFailed {
+                        HStack(spacing: 6) {
+                            Button {
+                                service.retryDownload(id: item.id)
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "arrow.clockwise")
+                                        .font(.caption2.weight(.bold))
+                                    Text("Thử lại")
+                                        .font(.caption.weight(.semibold))
+                                }
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(Color.accentColor.opacity(0.14))
+                                .foregroundColor(.accentColor)
+                                .clipShape(Capsule())
+                            }
+                            .buttonStyle(.plain)
+
+                            Button {
+                                withAnimation(.easeInOut(duration: 0.2)) {
+                                    service.removeFinishedDownloadEntry(id: item.id)
+                                }
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.caption.weight(.bold))
+                                    .foregroundColor(.secondary)
+                                    .frame(width: 26, height: 26)
+                                    .background(AppTheme.subtleSurface)
+                                    .clipShape(Circle())
+                            }
+                            .buttonStyle(.plain)
+                        }
                     } else {
                         Button {
                             withAnimation(.easeInOut(duration: 0.2)) {
@@ -378,13 +534,13 @@ struct DownloadsView: View {
                 } else {
                     VStack(spacing: 6) {
                         ProgressView(value: min(max(item.percent, 0), 1))
-                            .tint(.accentColor)
+                            .tint(item.isPaused ? .orange : .accentColor)
 
                         HStack {
                             Text(stageLabel(item.stage))
                                 .font(.caption)
-                                .foregroundColor(.secondary)
-                            if item.speedBytesPerSec > 0 && item.stage == "downloading" {
+                                .foregroundColor(item.isPaused ? .orange : .secondary)
+                            if item.speedBytesPerSec > 0 && item.state == .downloading {
                                 Text("• \(ByteCountFormatter.string(fromByteCount: Int64(item.speedBytesPerSec), countStyle: .file))/s")
                                     .font(.caption)
                                     .fontWeight(.semibold)
@@ -393,6 +549,10 @@ struct DownloadsView: View {
                             Spacer()
                             if item.totalBytes > 0 {
                                 Text("\(ByteCountFormatter.string(fromByteCount: item.downloadedBytes, countStyle: .file)) / \(ByteCountFormatter.string(fromByteCount: item.totalBytes, countStyle: .file))")
+                                    .font(.caption2)
+                                    .foregroundColor(.secondary)
+                            } else if item.downloadedBytes > 0 {
+                                Text(ByteCountFormatter.string(fromByteCount: item.downloadedBytes, countStyle: .file))
                                     .font(.caption2)
                                     .foregroundColor(.secondary)
                             }
@@ -442,7 +602,16 @@ struct DownloadsView: View {
 
     @ViewBuilder
     private func downloadedFileRow(_ file: DownloadedIPA, showDivider: Bool) -> some View {
+        let isSelected = selectedFileIDs.contains(file.id)
+        let minOSLabel = service.ipaMetaCache[file.url]?.minimumOSLabel
+
         HStack(spacing: 12) {
+            if isSelectionMode {
+                Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                    .font(.title3)
+                    .foregroundColor(isSelected ? .accentColor : .secondary.opacity(0.6))
+            }
+
             ModernIconBadge(systemName: "shippingbox.fill", gradient: AppTheme.purpleGradient, size: 36, cornerRadius: 10)
 
             VStack(alignment: .leading, spacing: 3) {
@@ -455,6 +624,12 @@ struct DownloadsView: View {
                         .font(.caption)
                         .fontWeight(.semibold)
                         .foregroundColor(.accentColor)
+                    if let minOSLabel {
+                        Text("• \(minOSLabel)")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                            .lineLimit(1)
+                    }
                     Text("• \(file.createdAt.formatted(date: .abbreviated, time: .shortened))")
                         .font(.caption)
                         .foregroundColor(.secondary)
@@ -464,77 +639,90 @@ struct DownloadsView: View {
 
             Spacer(minLength: 6)
 
-            HStack(spacing: 8) {
-                Button {
-                    fileToInstall = file
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "arrow.down.app.fill")
-                            .font(.caption)
-                        Text("Cài")
-                            .font(.caption)
-                            .fontWeight(.bold)
-                    }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 7)
-                    .background(AppTheme.primaryGradient)
-                    .foregroundColor(.white)
-                    .clipShape(Capsule())
-                }
-                .buttonStyle(.plain)
-
-                Menu {
+            if !isSelectionMode {
+                HStack(spacing: 8) {
                     Button {
                         fileToInstall = file
                     } label: {
-                        Label("Cài đặt trực tiếp vào máy (OTA)", systemImage: "arrow.down.app.fill")
+                        HStack(spacing: 4) {
+                            Image(systemName: "arrow.down.app.fill")
+                                .font(.caption)
+                            Text("Cài")
+                                .font(.caption)
+                                .fontWeight(.bold)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .background(AppTheme.primaryGradient)
+                        .foregroundColor(.white)
+                        .clipShape(Capsule())
                     }
+                    .buttonStyle(.plain)
 
-                    Button {
-                        shareURL = file.url
+                    Menu {
+                        Button {
+                            fileToInstall = file
+                        } label: {
+                            Label("Cài đặt trực tiếp vào máy (OTA)", systemImage: "arrow.down.app.fill")
+                        }
+
+                        Button {
+                            shareItems = IdentifiableShareItems(urls: [file.url])
+                        } label: {
+                            Label("Chia sẻ / Mở qua ESign, TrollStore...", systemImage: "square.and.arrow.up")
+                        }
+
+                        Button {
+                            newFileName = file.name.replacingOccurrences(of: ".ipa", with: "")
+                            fileToRename = file
+                        } label: {
+                            Label("Đổi tên file .ipa", systemImage: "pencil")
+                        }
+
+                        Button {
+                            UIPasteboard.general.string = "\(file.name) (Apple ID: \(file.accountEmail), Size: \(file.formattedSize))"
+                        } label: {
+                            Label("Sao chép thông tin & Apple ID", systemImage: "doc.on.doc")
+                        }
+
+                        Divider()
+
+                        Button(role: .destructive) {
+                            service.deleteDownloadedFile(file)
+                        } label: {
+                            Label("Xóa file", systemImage: "trash")
+                        }
                     } label: {
-                        Label("Chia sẻ / Mở qua ESign, TrollStore...", systemImage: "square.and.arrow.up")
+                        Image(systemName: "ellipsis")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundColor(.secondary)
+                            .frame(width: 30, height: 30)
+                            .background(AppTheme.subtleSurface)
+                            .clipShape(Circle())
                     }
-
-                    Button {
-                        newFileName = file.name.replacingOccurrences(of: ".ipa", with: "")
-                        fileToRename = file
-                    } label: {
-                        Label("Đổi tên file .ipa", systemImage: "pencil")
-                    }
-
-                    Button {
-                        UIPasteboard.general.string = "\(file.name) (Apple ID: \(file.accountEmail), Size: \(file.formattedSize))"
-                    } label: {
-                        Label("Sao chép thông tin & Apple ID", systemImage: "doc.on.doc")
-                    }
-
-                    Divider()
-
-                    Button(role: .destructive) {
-                        service.deleteDownloadedFile(file)
-                    } label: {
-                        Label("Xóa file", systemImage: "trash")
-                    }
-                } label: {
-                    Image(systemName: "ellipsis")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundColor(.secondary)
-                        .frame(width: 30, height: 30)
-                        .background(AppTheme.subtleSurface)
-                        .clipShape(Circle())
+                    .buttonStyle(.plain)
                 }
-                .buttonStyle(.plain)
             }
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 11)
         .overlay(alignment: .bottom) {
             if showDivider {
-                Divider().padding(.leading, 56)
+                Divider().padding(.leading, isSelectionMode ? 88 : 56)
             }
         }
         .contentShape(Rectangle())
+        .onTapGesture {
+            guard isSelectionMode else { return }
+            if isSelected {
+                selectedFileIDs.remove(file.id)
+            } else {
+                selectedFileIDs.insert(file.id)
+            }
+        }
+        .task(id: "\(file.url.path)_\(file.size)") {
+            await service.loadIPAMetadataIfNeeded(for: file)
+        }
         .contextMenu {
             Button {
                 fileToInstall = file
@@ -542,7 +730,7 @@ struct DownloadsView: View {
                 Label("Cài đặt trực tiếp vào máy (OTA)", systemImage: "arrow.down.app.fill")
             }
             Button {
-                shareURL = file.url
+                shareItems = IdentifiableShareItems(urls: [file.url])
             } label: {
                 Label("Chia sẻ / Mở bằng...", systemImage: "square.and.arrow.up")
             }
@@ -565,11 +753,82 @@ struct DownloadsView: View {
         }
     }
 
+    private var selectionActionBar: some View {
+        let count = selectedFiles.count
+        let barContent = HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Đã chọn \(count) file")
+                    .font(.subheadline)
+                    .fontWeight(.semibold)
+                Text(ByteCountFormatter.string(fromByteCount: selectedStorageBytes, countStyle: .file))
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+            }
+
+            Spacer(minLength: 8)
+
+            Button {
+                shareItems = IdentifiableShareItems(urls: selectedFiles.map(\.url))
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "square.and.arrow.up")
+                    Text("Chia sẻ")
+                }
+                .font(.caption.weight(.bold))
+                .padding(.horizontal, 13)
+                .padding(.vertical, 8)
+                .background(Color.accentColor.opacity(count == 0 ? 0.08 : 0.16))
+                .foregroundColor(count == 0 ? .secondary : .accentColor)
+                .clipShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .disabled(count == 0)
+
+            Button {
+                confirmDeleteSelected = true
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "trash.fill")
+                    Text("Xóa")
+                }
+                .font(.caption.weight(.bold))
+                .padding(.horizontal, 13)
+                .padding(.vertical, 8)
+                .background(Color.red.opacity(count == 0 ? 0.08 : 0.16))
+                .foregroundColor(count == 0 ? .secondary : .red)
+                .clipShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .disabled(count == 0)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 11)
+
+        return Group {
+            if #available(iOS 26.0, *) {
+                barContent
+                    .liquidGlassRoundedRect(cornerRadius: 20, interactive: false)
+            } else {
+                barContent
+                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 18, style: .continuous)
+                            .stroke(Color.primary.opacity(0.08), lineWidth: 0.75)
+                    )
+            }
+        }
+        .shadow(color: Color.black.opacity(0.14), radius: 14, x: 0, y: 6)
+        .padding(.horizontal, 16)
+        .padding(.bottom, 12)
+    }
+
     private func stageLabel(_ stage: String) -> String {
         switch stage {
+        case "queued": return "Đang chờ trong hàng đợi..."
         case "preparing": return "Đang chuẩn bị..."
         case "acquiring_license": return "Đang nhận bản quyền miễn phí..."
         case "downloading": return "Đang tải xuống..."
+        case "paused": return "Đã tạm dừng"
         case "patching_sinf": return "Đang đóng gói SINF..."
         case "completed": return "Hoàn tất"
         default: return stage
@@ -577,9 +836,9 @@ struct DownloadsView: View {
     }
 }
 
-private struct IdentifiableURL: Identifiable {
-    let url: URL
-    var id: URL { url }
+private struct IdentifiableShareItems: Identifiable {
+    let id = UUID()
+    let urls: [URL]
 }
 
 private struct ShareSheet: UIViewControllerRepresentable {
@@ -677,6 +936,10 @@ private struct IPAInstallerSheet: View {
                         Divider().padding(.leading, 14)
                     }
                     infoRow(title: "Dung lượng", value: file.formattedSize)
+                    if let minOS = session?.minimumOsVersion?.trimmingCharacters(in: .whitespacesAndNewlines), !minOS.isEmpty {
+                        Divider().padding(.leading, 14)
+                        infoRow(title: "Yêu cầu iOS", value: "iOS \(minOS) trở lên")
+                    }
                     Divider().padding(.leading, 14)
                     infoRow(title: "Apple ID bản quyền", value: file.accountEmail)
                     Divider().padding(.leading, 14)

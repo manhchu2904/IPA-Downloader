@@ -34,9 +34,62 @@ struct AppItem: Codable, Identifiable, Hashable {
     let artworkUrl: String?
     let sellerName: String?
     let platforms: [String]?
+    let fileSizeBytes: Int64?
+    let minimumOsVersion: String?
+    let purchaseDate: String?
+    let isDelisted: Bool?
+
+    private static let isoFormatter: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return f
+    }()
+
+    private static let isoFallbackFormatter = ISO8601DateFormatter()
+
+    private static let purchaseDateDisplayCache: NSCache<NSString, NSString> = {
+        let cache = NSCache<NSString, NSString>()
+        cache.countLimit = 1000
+        return cache
+    }()
 
     var formattedPrice: String {
         price <= 0 ? "Free" : String(format: "$%.2f", price)
+    }
+
+    var formattedFileSize: String? {
+        guard let bytes = fileSizeBytes, bytes > 0 else { return nil }
+        return ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+    }
+
+    var minimumOSLabel: String? {
+        guard let minOS = minimumOsVersion?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !minOS.isEmpty else {
+            return nil
+        }
+        return "iOS \(minOS)+"
+    }
+
+    var isRemovedFromStore: Bool {
+        isDelisted == true
+    }
+
+    var parsedPurchaseDate: Date? {
+        guard let purchaseDate, !purchaseDate.isEmpty else { return nil }
+        return Self.isoFormatter.date(from: purchaseDate)
+            ?? Self.isoFallbackFormatter.date(from: purchaseDate)
+    }
+
+    var formattedPurchaseDate: String? {
+        guard let purchaseDate, !purchaseDate.isEmpty else { return nil }
+        let key = purchaseDate as NSString
+        if let cached = Self.purchaseDateDisplayCache.object(forKey: key) {
+            return cached as String
+        }
+        guard let parsed = parsedPurchaseDate else { return nil }
+        let formatted = parsed.formatted(date: .numeric, time: .omitted)
+        Self.purchaseDateDisplayCache.setObject(formatted as NSString, forKey: key)
+        return formatted
     }
 }
 
@@ -58,19 +111,39 @@ struct DownloadResult: Codable {
     let fileSize: Int64
 }
 
-struct ActiveDownload: Identifiable {
+enum DownloadState: String, Codable {
+    case preparing
+    case downloading
+    case paused
+    case patching
+    case completed
+    case failed
+}
+
+struct ActiveDownload: Identifiable, Codable {
     let id: String
-    let appName: String
-    let bundleId: String
+    let app: AppItem
+    let externalVersionId: String
     let versionLabel: String
+    let platform: String
+    let accountId: String
     let accountEmail: String
     var downloadedBytes: Int64 = 0
     var totalBytes: Int64 = 0
     var speedBytesPerSec: Double = 0
     var percent: Double = 0
     var stage: String = "preparing"
+    var state: DownloadState = .preparing
     var errorMessage: String?
-    var isCompleted: Bool = false
+
+    var appName: String { app.name }
+    var bundleId: String { app.bundleId }
+    var isCompleted: Bool { state == .completed }
+    var isPaused: Bool { state == .paused }
+    var isFailed: Bool { state == .failed }
+    var isRunning: Bool {
+        state == .preparing || state == .downloading || state == .patching
+    }
 }
 
 struct DownloadedIPA: Identifiable, Hashable {
@@ -91,6 +164,7 @@ struct InstallSession: Codable, Identifiable {
     let bundleId: String
     let appName: String
     let version: String
+    let minimumOsVersion: String?
     let fileSize: Int64
     let httpPort: Int
     let httpsPort: Int
@@ -100,6 +174,70 @@ struct InstallSession: Codable, Identifiable {
     let localHttpsFallbackItmsUrl: String?
     let safariInstallUrl: String
     let caCertUrl: String
+
+    var minimumOSLabel: String? {
+        guard let minOS = minimumOsVersion?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !minOS.isEmpty else {
+            return nil
+        }
+        return "iOS \(minOS)+"
+    }
+}
+
+struct IPAPackageMeta: Codable, Hashable {
+    let bundleId: String
+    let version: String
+    let minimumOsVersion: String?
+    let fileSize: Int64
+
+    var minimumOSLabel: String? {
+        guard let minOS = minimumOsVersion?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !minOS.isEmpty else {
+            return nil
+        }
+        return "iOS \(minOS)+"
+    }
+}
+
+struct OwnedAppsPage: Codable {
+    let count: Int
+    let totalCount: Int
+    let page: Int
+    let hasMore: Bool
+    let results: [AppItem]
+}
+
+struct CachedOwnedApps: Codable {
+    let updatedAt: Date
+    let totalCount: Int
+    let hasMore: Bool
+    let loadedPage: Int
+    let apps: [AppItem]
+}
+
+struct UndoDeleteBanner: Identifiable, Equatable {
+    let id: UUID
+    let count: Int
+    let totalBytes: Int64
+
+    var formattedSize: String {
+        ByteCountFormatter.string(fromByteCount: totalBytes, countStyle: .file)
+    }
+}
+
+enum AppToastKind: Equatable {
+    case download(accountEmail: String)
+    case deleteUndo(count: Int, formattedSize: String)
+    case info
+}
+
+struct AppToastBanner: Identifiable, Equatable {
+    let id: UUID
+    let kind: AppToastKind
+    let icon: String
+    let title: String
+    let subtitle: String?
+    let actionTitle: String?
 }
 
 enum LocalCACertTrustState: Equatable {

@@ -79,6 +79,22 @@ struct SearchView: View {
                 }
             }
             .navigationTitle("IPA Downloader")
+            .searchable(
+                text: $query,
+                placement: .navigationBarDrawer(displayMode: .always),
+                prompt: "Tên app, Bundle ID, App ID hoặc link App Store..."
+            )
+            .autocapitalization(.none)
+            .disableAutocorrection(true)
+            .onSubmit(of: .search) {
+                guard service.selectedAccount != nil else { return }
+                runSearch()
+            }
+            .onChange(of: query) { newValue in
+                if newValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    clearSearchResults()
+                }
+            }
             .alert("Bảng nhớ tạm trống", isPresented: $showEmptyClipboardAlert) {
                 Button("Đóng", role: .cancel) {}
             } message: {
@@ -90,63 +106,49 @@ struct SearchView: View {
 
     private var filterHeader: some View {
         LiquidGlassGroup(spacing: 10) {
-            VStack(spacing: 10) {
-                ModernSearchBar(
-                    text: $query,
-                    prompt: "Tên app, Bundle ID, App ID hoặc link App Store...",
-                    onSubmit: { runSearch() },
-                    onClear: { clearSearchResults() }
-                )
-                .onChange(of: query) { newValue in
-                    if newValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        clearSearchResults()
-                    }
-                }
-
-                HStack(spacing: 10) {
-                    Menu {
-                        ForEach(Storefront.all) { sf in
-                            Button {
-                                selectedStorefront = sf
-                                if !query.trimmingCharacters(in: .whitespaces).isEmpty {
-                                    runSearch()
-                                }
-                            } label: {
-                                HStack {
-                                    Text("\(sf.flag) \(sf.name) (\(sf.code))")
-                                    if sf.id == selectedStorefront.id {
-                                        Image(systemName: "checkmark")
-                                    }
+            HStack(spacing: 10) {
+                Menu {
+                    ForEach(Storefront.all) { sf in
+                        Button {
+                            selectedStorefront = sf
+                            if !query.trimmingCharacters(in: .whitespaces).isEmpty {
+                                runSearch()
+                            }
+                        } label: {
+                            HStack {
+                                Text("\(sf.flag) \(sf.name) (\(sf.code))")
+                                if sf.id == selectedStorefront.id {
+                                    Image(systemName: "checkmark")
                                 }
                             }
                         }
-                    } label: {
-                        HStack(spacing: 6) {
-                            Text(selectedStorefront.flag)
-                                .font(.subheadline)
-                            Text(selectedStorefront.code)
-                                .font(.subheadline)
-                                .fontWeight(.semibold)
-                            Image(systemName: "chevron.down")
-                                .font(.caption2)
-                                .foregroundColor(.secondary)
-                        }
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 7)
-                        .foregroundColor(.primary)
-                        .liquidGlassRoundedRect(cornerRadius: 10, interactive: true)
                     }
+                } label: {
+                    HStack(spacing: 6) {
+                        Text(selectedStorefront.flag)
+                            .font(.subheadline)
+                        Text(selectedStorefront.code)
+                            .font(.subheadline)
+                            .fontWeight(.semibold)
+                        Image(systemName: "chevron.down")
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 7)
+                    .foregroundColor(.primary)
+                    .liquidGlassRoundedRect(cornerRadius: 10, interactive: true)
+                }
 
-                    Picker("Nền tảng", selection: $selectedPlatform) {
-                        ForEach(platforms, id: \.0) { item in
-                            Text(item.1).tag(item.0)
-                        }
+                Picker("Nền tảng", selection: $selectedPlatform) {
+                    ForEach(platforms, id: \.0) { item in
+                        Text(item.1).tag(item.0)
                     }
-                    .pickerStyle(.segmented)
-                    .onChange(of: selectedPlatform) { _ in
-                        if !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                            runSearch()
-                        }
+                }
+                .pickerStyle(.segmented)
+                .onChange(of: selectedPlatform) { _ in
+                    if !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        runSearch()
                     }
                 }
             }
@@ -325,12 +327,21 @@ private struct SearchAppCard: View {
                             .foregroundColor(.secondary)
                             .clipShape(Capsule())
 
-                        Text(app.bundleId)
-                            .font(.caption2)
-                            .foregroundColor(.secondary)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
+                        if let sizeText = app.formattedFileSize {
+                            Text(sizeText)
+                                .font(.caption2)
+                                .fontWeight(.medium)
+                                .foregroundColor(.secondary)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.85)
+                        }
                     }
+
+                    Text(app.bundleId)
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
                 }
 
                 Spacer(minLength: 6)
@@ -339,6 +350,8 @@ private struct SearchAppCard: View {
                     Text(app.price <= 0 ? "Miễn phí" : app.formattedPrice)
                         .font(.caption)
                         .fontWeight(.bold)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                         .padding(.horizontal, 10)
                         .padding(.vertical, 5)
                         .background(Color.accentColor.opacity(0.14))

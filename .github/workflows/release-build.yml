@@ -24,6 +24,10 @@ jobs:
   release-ios:
     name: Build & Package Release IPA
     runs-on: macos-26
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_INSTALL_CLEANUP: "1"
+      HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
 
     steps:
       - name: Checkout repository
@@ -60,21 +64,53 @@ jobs:
           echo "build_number=${BUILD_NUMBER}" >> "$GITHUB_OUTPUT"
 
       - name: Set up Go
+        id: setup-go
         uses: actions/setup-go@v6
         with:
           go-version: "1.26.x"
+          cache: true
+          cache-dependency-path: Core/go.sum
+
+      - name: Cache gomobile tools
+        id: cache-gomobile
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/go/bin/gomobile
+            ~/go/bin/gobind
+            ~/go/pkg/gomobile
+          key: gomobile-tools-${{ runner.os }}-${{ runner.arch }}-${{ steps.setup-go.outputs.go-version }}
+
+      - name: Cache libunicorn.a
+        id: cache-unicorn
+        uses: actions/cache@v4
+        with:
+          path: iOS/Frameworks/libunicorn.a
+          key: unicorn-2.1.4-${{ runner.os }}-${{ runner.arch }}-Release-${{ hashFiles('scripts/patches/unicorn-ios.patch') }}
 
       - name: Install build tools (cmake, xcodegen, gomobile)
         run: |
-          brew install cmake xcodegen
-          go install golang.org/x/mobile/cmd/gomobile@latest
-          go install golang.org/x/mobile/cmd/gobind@latest
-          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+          GOPATH_BIN="$(go env GOPATH)/bin"
+          echo "$GOPATH_BIN" >> "$GITHUB_PATH"
+          export PATH="$GOPATH_BIN:$PATH"
 
-      - name: Initialize gomobile
-        run: gomobile init
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+
+          if [ "${{ steps.cache-unicorn.outputs.cache-hit }}" != "true" ] && ! command -v cmake >/dev/null 2>&1; then
+            brew install cmake
+          fi
+
+          if [ "${{ steps.cache-gomobile.outputs.cache-hit }}" != "true" ]; then
+            go install golang.org/x/mobile/cmd/gomobile@latest
+            go install golang.org/x/mobile/cmd/gobind@latest
+            gomobile init
+          fi
 
       - name: Build libunicorn.a and Ipatoolbridge.xcframework (Release)
+        env:
+          USE_CACHED_UNICORN: "1"
         run: |
           chmod +x scripts/build-xcframework.sh
           ./scripts/build-xcframework.sh

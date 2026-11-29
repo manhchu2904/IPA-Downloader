@@ -14,87 +14,162 @@ import (
 
 // AppDTO represents an App Store application for Swift.
 type AppDTO struct {
-	ID         int64    `json:"id"`
-	BundleID   string   `json:"bundleId"`
-	Name       string   `json:"name"`
-	Version    string   `json:"version"`
-	Price      float64  `json:"price"`
-	ArtworkURL string   `json:"artworkUrl,omitempty"`
-	SellerName string   `json:"sellerName,omitempty"`
-	Platforms  []string `json:"platforms,omitempty"`
+	ID               int64    `json:"id"`
+	BundleID         string   `json:"bundleId"`
+	Name             string   `json:"name"`
+	Version          string   `json:"version"`
+	Price            float64  `json:"price"`
+	ArtworkURL       string   `json:"artworkUrl,omitempty"`
+	SellerName       string   `json:"sellerName,omitempty"`
+	Platforms        []string `json:"platforms,omitempty"`
+	FileSizeBytes    int64    `json:"fileSizeBytes,omitempty"`
+	MinimumOSVersion string   `json:"minimumOsVersion,omitempty"`
+	PurchaseDate     string   `json:"purchaseDate,omitempty"`
+	IsDelisted       bool     `json:"isDelisted,omitempty"`
 }
 
-var catalogHTTPClient = &http.Client{Timeout: 6 * time.Second}
+var catalogHTTPClient = &http.Client{Timeout: 8 * time.Second}
 
-func enrichAppDTOsWithArtwork(apps []AppDTO) {
+func parseFlexibleInt64(raw json.RawMessage) int64 {
+	trimmed := strings.TrimSpace(string(raw))
+	trimmed = strings.Trim(trimmed, `"`)
+	if trimmed == "" || trimmed == "null" {
+		return 0
+	}
+	v, err := strconv.ParseInt(trimmed, 10, 64)
+	if err != nil {
+		return 0
+	}
+	return v
+}
+
+func enrichAppDTOsWithArtwork(apps []AppDTO, markDelisted bool) {
 	if len(apps) == 0 {
 		return
 	}
-	ids := make([]string, 0, len(apps))
-	for _, a := range apps {
-		if a.ID > 0 {
-			ids = append(ids, strconv.FormatInt(a.ID, 10))
-		}
-	}
-	if len(ids) == 0 {
-		return
+
+	type lookupMeta struct {
+		artwork          string
+		seller           string
+		fileSizeBytes    int64
+		minimumOSVersion string
+		version          string
+		price            float64
+		bundleID         string
+		name             string
 	}
 
-	params := url.Values{}
-	params.Set("id", strings.Join(ids, ","))
-	req, err := http.NewRequest(http.MethodGet, "https://itunes.apple.com/lookup?"+params.Encode(), nil)
-	if err != nil {
-		return
-	}
-	resp, err := catalogHTTPClient.Do(req)
-	if err != nil {
-		return
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return
-	}
-
-	var payload struct {
-		Results []struct {
-			TrackID       int64  `json:"trackId"`
-			ArtworkURL100 string `json:"artworkUrl100"`
-			ArtworkURL512 string `json:"artworkUrl512"`
-			ArtworkURL60  string `json:"artworkUrl60"`
-			ArtistName    string `json:"artistName"`
-			SellerName    string `json:"sellerName"`
-		} `json:"results"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
-		return
-	}
-
-	byID := make(map[int64]struct {
-		artwork string
-		seller  string
-	}, len(payload.Results))
-	for _, item := range payload.Results {
-		art := item.ArtworkURL100
-		if art == "" {
-			art = item.ArtworkURL512
+	const batchSize = 150
+	for start := 0; start < len(apps); start += batchSize {
+		end := start + batchSize
+		if end > len(apps) {
+			end = len(apps)
 		}
-		if art == "" {
-			art = item.ArtworkURL60
-		}
-		seller := item.ArtistName
-		if seller == "" {
-			seller = item.SellerName
-		}
-		byID[item.TrackID] = struct {
-			artwork string
-			seller  string
-		}{artwork: art, seller: seller}
-	}
 
-	for i := range apps {
-		if meta, ok := byID[apps[i].ID]; ok {
-			apps[i].ArtworkURL = meta.artwork
-			apps[i].SellerName = meta.seller
+		seen := make(map[string]struct{}, end-start)
+		ids := make([]string, 0, end-start)
+		for i := start; i < end; i++ {
+			if apps[i].ID > 0 {
+				idStr := strconv.FormatInt(apps[i].ID, 10)
+				if _, exists := seen[idStr]; !exists {
+					seen[idStr] = struct{}{}
+					ids = append(ids, idStr)
+				}
+			}
+		}
+		if len(ids) == 0 {
+			continue
+		}
+
+		params := url.Values{}
+		params.Set("id", strings.Join(ids, ","))
+		req, err := http.NewRequest(http.MethodGet, "https://itunes.apple.com/lookup?"+params.Encode(), nil)
+		if err != nil {
+			continue
+		}
+		resp, err := catalogHTTPClient.Do(req)
+		if err != nil {
+			continue
+		}
+
+		var payload struct {
+			Results []struct {
+				TrackID          int64           `json:"trackId"`
+				BundleID         string          `json:"bundleId"`
+				TrackName        string          `json:"trackName"`
+				Version          string          `json:"version"`
+				Price            float64         `json:"price"`
+				ArtworkURL100    string          `json:"artworkUrl100"`
+				ArtworkURL512    string          `json:"artworkUrl512"`
+				ArtworkURL60     string          `json:"artworkUrl60"`
+				ArtistName       string          `json:"artistName"`
+				SellerName       string          `json:"sellerName"`
+				FileSizeBytes    json.RawMessage `json:"fileSizeBytes"`
+				MinimumOSVersion string          `json:"minimumOsVersion"`
+			} `json:"results"`
+		}
+
+		batchOK := resp.StatusCode == http.StatusOK
+		if batchOK {
+			if decErr := json.NewDecoder(resp.Body).Decode(&payload); decErr != nil {
+				batchOK = false
+			}
+		}
+		resp.Body.Close()
+		if !batchOK {
+			continue
+		}
+
+		byID := make(map[int64]lookupMeta, len(payload.Results))
+		for _, item := range payload.Results {
+			art := item.ArtworkURL100
+			if art == "" {
+				art = item.ArtworkURL512
+			}
+			if art == "" {
+				art = item.ArtworkURL60
+			}
+			seller := item.ArtistName
+			if seller == "" {
+				seller = item.SellerName
+			}
+			byID[item.TrackID] = lookupMeta{
+				artwork:          art,
+				seller:           seller,
+				fileSizeBytes:    parseFlexibleInt64(item.FileSizeBytes),
+				minimumOSVersion: strings.TrimSpace(item.MinimumOSVersion),
+				version:          strings.TrimSpace(item.Version),
+				price:            item.Price,
+				bundleID:         strings.TrimSpace(item.BundleID),
+				name:             strings.TrimSpace(item.TrackName),
+			}
+		}
+
+		for i := start; i < end; i++ {
+			if meta, ok := byID[apps[i].ID]; ok {
+				apps[i].ArtworkURL = meta.artwork
+				apps[i].SellerName = meta.seller
+				if meta.fileSizeBytes > 0 {
+					apps[i].FileSizeBytes = meta.fileSizeBytes
+				}
+				if meta.minimumOSVersion != "" {
+					apps[i].MinimumOSVersion = meta.minimumOSVersion
+				}
+				if apps[i].Version == "" && meta.version != "" {
+					apps[i].Version = meta.version
+				}
+				if apps[i].BundleID == "" && meta.bundleID != "" {
+					apps[i].BundleID = meta.bundleID
+				}
+				if apps[i].Name == "" && meta.name != "" {
+					apps[i].Name = meta.name
+				}
+				if apps[i].Price == 0 && meta.price > 0 {
+					apps[i].Price = meta.price
+				}
+			} else if markDelisted && apps[i].ID > 0 {
+				apps[i].IsDelisted = true
+			}
 		}
 	}
 }
@@ -104,13 +179,18 @@ func toAppDTO(a appstore.App) AppDTO {
 	for _, p := range a.Platforms {
 		platforms = append(platforms, string(p))
 	}
+	var purchaseDate string
+	if !a.PurchaseDate.IsZero() {
+		purchaseDate = a.PurchaseDate.UTC().Format(time.RFC3339)
+	}
 	return AppDTO{
-		ID:        a.ID,
-		BundleID:  a.BundleID,
-		Name:      a.Name,
-		Version:   a.Version,
-		Price:     a.Price,
-		Platforms: platforms,
+		ID:           a.ID,
+		BundleID:     a.BundleID,
+		Name:         a.Name,
+		Version:      a.Version,
+		Price:        a.Price,
+		Platforms:    platforms,
+		PurchaseDate: purchaseDate,
 	}
 }
 
@@ -154,7 +234,7 @@ func (c *Client) Search(accountID, term, storefrontOverride, platformName string
 	for _, a := range out.Results {
 		results = append(results, toAppDTO(a))
 	}
-	enrichAppDTOsWithArtwork(results)
+	enrichAppDTOsWithArtwork(results, false)
 
 	b, err := json.Marshal(results)
 	return string(b), err
@@ -186,7 +266,7 @@ func (c *Client) Lookup(accountID, bundleID string, appID int64, storefrontOverr
 	}
 
 	items := []AppDTO{toAppDTO(out.App)}
-	enrichAppDTOsWithArtwork(items)
+	enrichAppDTOsWithArtwork(items, false)
 	b, err := json.Marshal(items[0])
 	return string(b), err
 }

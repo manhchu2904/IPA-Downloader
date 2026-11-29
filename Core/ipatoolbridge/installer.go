@@ -38,6 +38,7 @@ type InstallSessionDTO struct {
 	BundleID                  string `json:"bundleId"`
 	AppName                   string `json:"appName"`
 	Version                   string `json:"version"`
+	MinimumOSVersion          string `json:"minimumOsVersion,omitempty"`
 	FileSize                  int64  `json:"fileSize"`
 	HTTPPort                  int    `json:"httpPort"`
 	HTTPSPort                 int    `json:"httpsPort"`
@@ -50,10 +51,11 @@ type InstallSessionDTO struct {
 }
 
 type ipaMetadata struct {
-	BundleID    string
-	AppName     string
-	Version     string
-	FileSize    int64
+	BundleID         string
+	AppName          string
+	Version          string
+	MinimumOSVersion string
+	FileSize         int64
 }
 
 var (
@@ -146,10 +148,11 @@ func (c *Client) InspectIPA(ipaPath string) (string, error) {
 		return "", err
 	}
 	dto := InstallSessionDTO{
-		BundleID: meta.BundleID,
-		AppName:  meta.AppName,
-		Version:  meta.Version,
-		FileSize: meta.FileSize,
+		BundleID:         meta.BundleID,
+		AppName:          meta.AppName,
+		Version:          meta.Version,
+		MinimumOSVersion: meta.MinimumOSVersion,
+		FileSize:         meta.FileSize,
 	}
 	b, err := json.Marshal(dto)
 	return string(b), err
@@ -230,11 +233,14 @@ func inspectIPAFile(ipaPath string) (ipaMetadata, error) {
 		appName = fallbackAppName
 	}
 
+	minOS, _ := dict["MinimumOSVersion"].(string)
+
 	return ipaMetadata{
-		BundleID: strings.TrimSpace(bundleID),
-		AppName:  strings.TrimSpace(appName),
-		Version:  strings.TrimSpace(version),
-		FileSize: fi.Size(),
+		BundleID:         strings.TrimSpace(bundleID),
+		AppName:          strings.TrimSpace(appName),
+		Version:          strings.TrimSpace(version),
+		MinimumOSVersion: strings.TrimSpace(minOS),
+		FileSize:         fi.Size(),
 	}, nil
 }
 
@@ -428,6 +434,7 @@ func (c *Client) StartIPAInstaller(ipaPath string, listener InstallProgressListe
 		BundleID:                  meta.BundleID,
 		AppName:                   meta.AppName,
 		Version:                   meta.Version,
+		MinimumOSVersion:          meta.MinimumOSVersion,
 		FileSize:                  meta.FileSize,
 		HTTPPort:                  httpPort,
 		HTTPSPort:                 httpsPort,

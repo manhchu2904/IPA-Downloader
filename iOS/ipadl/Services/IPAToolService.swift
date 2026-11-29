@@ -1,4 +1,5 @@
 import Foundation
+import SwiftUI
 import Darwin
 import Security
 import Ipatoolbridge
@@ -9,6 +10,14 @@ final class IPAToolService: ObservableObject {
     @Published var selectedAccountId: String?
     @Published var activeDownloads: [ActiveDownload] = []
     @Published var downloadedFiles: [DownloadedIPA] = []
+    @Published var ipaMetaCache: [URL: IPAPackageMeta] = [:]
+    @Published var ownedAppsByAccount: [String: CachedOwnedApps] = [:]
+    @Published var isLoadingOwnedApps: Bool = false
+    @Published var isLoadingMoreOwnedApps: Bool = false
+    @Published var ownedAppsError: String?
+    @Published var undoDeleteBanner: UndoDeleteBanner?
+    @Published var activeToast: AppToastBanner?
+    @Published var isBottomSelectionBarVisible: Bool = false
     @Published var activeInstallSession: InstallSession?
     @Published var isCACertServerRunning: Bool = false
     @Published var localCATrustState: LocalCACertTrustState = .notInstalled
@@ -22,12 +31,23 @@ final class IPAToolService: ObservableObject {
     private var client: IpatoolbridgeClient?
     // Concurrent queue so long-running downloads never block search, login, or version lookups.
     private let workQueue = DispatchQueue(label: "com.ipadl.ipatool.work", qos: .userInitiated, attributes: .concurrent)
+    // Serial utility queue so background IPA unzipping/inspection never spikes CPU or I/O.
+    private let ipaMetaQueue = DispatchQueue(label: "com.ipadl.ipatool.ipameta", qos: .utility)
     private let decoder = JSONDecoder()
     private let encoder = JSONEncoder()
+    private var baseDirURL: URL?
     private var versionMetadataCache: [String: VersionMetadata] = [:]
     private var versionCacheFileURL: URL?
+    private var downloadsQueueFileURL: URL?
+    private var loadingIPAMetaURLs: Set<URL> = []
+    private var activeAttemptIDs: [String: String] = [:]
+    private var pendingUndoBatch: PendingDeleteBatch?
+    private var undoCommitTask: Task<Void, Never>?
+    private var toastDismissTask: Task<Void, Never>?
     private var isRuntimePrepared = false
     private var prepareTask: Task<Void, Error>?
+    private let maxConcurrentDownloads = 2
+    private var lastQueuePersistTime = Date.distantPast
 
     var selectedAccount: AppleAccount? {
         if let id = selectedAccountId, let match = accounts.first(where: { $0.id == id }) {
@@ -48,6 +68,10 @@ final class IPAToolService: ObservableObject {
             let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             let baseDir = appSupport.appendingPathComponent("IPADownloaderCore", isDirectory: true)
             try FileManager.default.createDirectory(at: baseDir, withIntermediateDirectories: true)
+            self.baseDirURL = baseDir
+
+            let staleTrash = FileManager.default.temporaryDirectory.appendingPathComponent("undo_trash", isDirectory: true)
+            try? FileManager.default.removeItem(at: staleTrash)
 
             let cacheFile = baseDir.appendingPathComponent("version_metadata_cache.json")
             self.versionCacheFileURL = cacheFile
@@ -55,6 +79,9 @@ final class IPAToolService: ObservableObject {
                let cached = try? decoder.decode([String: VersionMetadata].self, from: data) {
                 self.versionMetadataCache = cached
             }
+
+            let queueFile = baseDir.appendingPathComponent("downloads_queue.json")
+            self.downloadsQueueFileURL = queueFile
 
             // Ensure HOME and TMPDIR exist before Go's runtime/stdlib cache lookups when launched via debugserver.
             setenv("HOME", baseDir.path, 1)
@@ -67,6 +94,17 @@ final class IPAToolService: ObservableObject {
                 throw err ?? NSError(domain: "IPADownloader", code: -1, userInfo: [NSLocalizedDescriptionKey: "Failed to initialize Go core"])
             }
             self.client = initialized
+            restoreDownloadsQueue()
+
+            NotificationCenter.default.addObserver(
+                forName: UIApplication.didEnterBackgroundNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor in
+                    self?.persistDownloadsQueue()
+                }
+            }
 
             Task {
                 await refreshAccounts()
@@ -317,7 +355,7 @@ final class IPAToolService: ObservableObject {
     }
 
     var hasActiveDownloads: Bool {
-        activeDownloads.contains { !$0.isCompleted && $0.errorMessage == nil } || activeInstallSession != nil || isCACertServerRunning
+        activeDownloads.contains { $0.isRunning } || activeInstallSession != nil || isCACertServerRunning
     }
 
     func listVersions(for app: AppItem, platform: String = "iphone", purchaseIfNeeded: Bool = false) async throws -> VersionHistory {
@@ -381,26 +419,254 @@ final class IPAToolService: ObservableObject {
         return dir
     }
 
-    func startDownload(app: AppItem, externalVersionId: String = "", versionLabel: String = "Latest", platform: String = "iphone", accountOverride: AppleAccount? = nil) {
-        guard let client, let account = accountOverride ?? selectedAccount else { return }
-        let downloadId = UUID().uuidString
-        let outputDir = accountDownloadDirectory(for: account.email).path
+    private func matchesDownloadTarget(
+        _ item: ActiveDownload,
+        appID: Int64,
+        accountID: String,
+        platform: String,
+        externalVersionId: String,
+        versionLabel: String
+    ) -> Bool {
+        guard item.app.id == appID,
+              item.accountId == accountID,
+              item.platform == platform else {
+            return false
+        }
+        if !externalVersionId.isEmpty && !item.externalVersionId.isEmpty {
+            return item.externalVersionId == externalVersionId
+        }
+        return item.externalVersionId == externalVersionId && item.versionLabel == versionLabel
+    }
 
+    func startDownload(app: AppItem, externalVersionId: String = "", versionLabel: String = "Latest", platform: String = "iphone", accountOverride: AppleAccount? = nil) {
+        guard client != nil, let account = accountOverride ?? selectedAccount else { return }
+
+        if let existing = activeDownloads.first(where: { item in
+            !item.isCompleted && matchesDownloadTarget(
+                item,
+                appID: app.id,
+                accountID: account.id,
+                platform: platform,
+                externalVersionId: externalVersionId,
+                versionLabel: versionLabel
+            )
+        }) {
+            if existing.isPaused {
+                resumeDownload(id: existing.id)
+            } else if existing.isFailed {
+                retryDownload(id: existing.id)
+            }
+            return
+        }
+
+        activeDownloads.removeAll { item in
+            item.isCompleted && matchesDownloadTarget(
+                item,
+                appID: app.id,
+                accountID: account.id,
+                platform: platform,
+                externalVersionId: externalVersionId,
+                versionLabel: versionLabel
+            )
+        }
+
+        let downloadId = UUID().uuidString
         let item = ActiveDownload(
             id: downloadId,
-            appName: app.name,
-            bundleId: app.bundleId,
+            app: app,
+            externalVersionId: externalVersionId,
             versionLabel: versionLabel,
-            accountEmail: account.email
+            platform: platform,
+            accountId: account.id,
+            accountEmail: account.email,
+            totalBytes: max(0, app.fileSizeBytes ?? 0)
         )
         activeDownloads.insert(item, at: 0)
+        enqueueOrExecuteDownload(downloadId: downloadId)
+    }
+
+    private func enqueueOrExecuteDownload(downloadId: String) {
+        guard let idx = activeDownloads.firstIndex(where: { $0.id == downloadId }) else { return }
+        let item = activeDownloads[idx]
+        guard let account = accounts.first(where: { $0.id == item.accountId }) ?? selectedAccount else {
+            var failedUpdated = item
+            failedUpdated.state = .failed
+            failedUpdated.stage = "failed"
+            failedUpdated.errorMessage = "Không tìm thấy tài khoản Apple ID để tải."
+            activeDownloads[idx] = failedUpdated
+            persistDownloadsQueue()
+            return
+        }
+
+        if activeAttemptIDs[downloadId] != nil {
+            return
+        }
+
+        if activeAttemptIDs.count < maxConcurrentDownloads {
+            var started = item
+            if started.downloadedBytes > 0 && started.stage != "preparing" {
+                started.state = .downloading
+                started.stage = "downloading"
+            } else if started.stage == "queued" {
+                started.state = .preparing
+                started.stage = "preparing"
+            }
+            started.speedBytesPerSec = 0
+            started.errorMessage = nil
+            activeDownloads[idx] = started
+            persistDownloadsQueue()
+            BackgroundDownloadManager.shared.updateActiveDownloadState(isActive: hasActiveDownloads)
+            executeDownload(downloadId: downloadId, account: account)
+        } else {
+            var queued = item
+            queued.state = .preparing
+            queued.stage = "queued"
+            queued.speedBytesPerSec = 0
+            queued.errorMessage = nil
+            activeDownloads[idx] = queued
+            persistDownloadsQueue()
+            BackgroundDownloadManager.shared.updateActiveDownloadState(isActive: hasActiveDownloads)
+        }
+    }
+
+    private func scheduleNextQueuedDownloads() {
+        guard client != nil else { return }
+        while activeAttemptIDs.count < maxConcurrentDownloads {
+            guard let nextItem = activeDownloads.reversed().first(where: { $0.isRunning && activeAttemptIDs[$0.id] == nil }) else {
+                break
+            }
+            enqueueOrExecuteDownload(downloadId: nextItem.id)
+            if activeAttemptIDs[nextItem.id] == nil,
+               activeDownloads.first(where: { $0.id == nextItem.id })?.isRunning == true {
+                break
+            }
+        }
+    }
+
+    func pauseDownload(id: String) {
+        guard let idx = activeDownloads.firstIndex(where: { $0.id == id }),
+              activeDownloads[idx].isRunning else {
+            return
+        }
+        let item = activeDownloads[idx]
+        let attemptId = activeAttemptIDs.removeValue(forKey: id)
+        var updated = activeDownloads[idx]
+        updated.state = .paused
+        updated.stage = "paused"
+        updated.speedBytesPerSec = 0
+        updated.errorMessage = nil
+        activeDownloads[idx] = updated
+        persistDownloadsQueue()
+        if let attemptId {
+            client?.pauseDownload(attemptId)
+        }
+        scheduleNextQueuedDownloads()
         BackgroundDownloadManager.shared.updateActiveDownloadState(isActive: hasActiveDownloads)
 
-        var lastSampleTime = Date()
-        var lastSampleBytes: Int64 = 0
+        if let client {
+            let outputDir = accountDownloadDirectory(for: item.accountEmail).path
+            Task {
+                let persisted = (try? await runBlocking {
+                    client.getPartialDownloadBytes(outputDir, bundleID: item.bundleId, appID: item.app.id)
+                }) ?? 0
+                if let currentIdx = activeDownloads.firstIndex(where: { $0.id == id }),
+                   activeDownloads[currentIdx].isPaused,
+                   persisted > 0 {
+                    var pausedUpdated = activeDownloads[currentIdx]
+                    pausedUpdated.downloadedBytes = max(pausedUpdated.downloadedBytes, persisted)
+                    let total = pausedUpdated.totalBytes
+                    if total > 0 {
+                        pausedUpdated.percent = min(1.0, Double(pausedUpdated.downloadedBytes) / Double(total))
+                    }
+                    activeDownloads[currentIdx] = pausedUpdated
+                    persistDownloadsQueue()
+                }
+            }
+        }
+    }
 
-        let listener = BridgeProgressListener { [weak self] id, downloaded, total, percent, stage in
+    func resumeDownload(id: String) {
+        guard let idx = activeDownloads.firstIndex(where: { $0.id == id }),
+              activeDownloads[idx].isPaused else {
+            return
+        }
+        let item = activeDownloads[idx]
+        guard (accounts.first(where: { $0.id == item.accountId }) ?? selectedAccount) != nil else {
+            var failedUpdated = activeDownloads[idx]
+            failedUpdated.state = .failed
+            failedUpdated.stage = "failed"
+            failedUpdated.errorMessage = "Không tìm thấy tài khoản Apple ID để tiếp tục tải."
+            activeDownloads[idx] = failedUpdated
+            persistDownloadsQueue()
+            return
+        }
+        var updated = activeDownloads[idx]
+        if updated.downloadedBytes > 0 {
+            updated.state = .downloading
+            updated.stage = "downloading"
+        } else {
+            updated.state = .preparing
+            updated.stage = "preparing"
+        }
+        updated.speedBytesPerSec = 0
+        updated.errorMessage = nil
+        activeDownloads[idx] = updated
+        enqueueOrExecuteDownload(downloadId: id)
+    }
+
+    func retryDownload(id: String) {
+        guard let idx = activeDownloads.firstIndex(where: { $0.id == id }),
+              activeDownloads[idx].isFailed else {
+            return
+        }
+        let item = activeDownloads[idx]
+        guard (accounts.first(where: { $0.id == item.accountId }) ?? selectedAccount) != nil else {
+            return
+        }
+        var updated = activeDownloads[idx]
+        updated.state = .preparing
+        updated.stage = "preparing"
+        updated.speedBytesPerSec = 0
+        updated.errorMessage = nil
+        activeDownloads[idx] = updated
+        enqueueOrExecuteDownload(downloadId: id)
+    }
+
+    func pauseAllDownloads() {
+        let runningIds = activeDownloads.filter { $0.isRunning }.map(\.id)
+        for id in runningIds {
+            pauseDownload(id: id)
+        }
+    }
+
+    func resumeAllDownloads() {
+        let pausedIds = activeDownloads.filter { $0.isPaused }.map(\.id)
+        for id in pausedIds {
+            resumeDownload(id: id)
+        }
+    }
+
+    private func executeDownload(downloadId: String, account: AppleAccount) {
+        guard let client,
+              let startIdx = activeDownloads.firstIndex(where: { $0.id == downloadId }) else {
+            return
+        }
+        let item = activeDownloads[startIdx]
+        let outputDir = accountDownloadDirectory(for: account.email).path
+        let attemptId = UUID().uuidString
+        activeAttemptIDs[downloadId] = attemptId
+
+        let progressLock = NSLock()
+        var lastSampleTime = Date()
+        var lastSampleBytes = item.downloadedBytes
+        var lastUIUpdateTime = Date.distantPast
+        var lastStage = ""
+        var lastReportedBytes: Int64 = -1
+        var lastReportedTotal: Int64 = -1
+
+        let listener = BridgeProgressListener { [weak self] _, downloaded, total, percent, stage in
             let now = Date()
+            progressLock.lock()
             let dt = now.timeIntervalSince(lastSampleTime)
             var calculatedSpeed: Double?
             if dt >= 0.35 {
@@ -409,15 +675,77 @@ final class IPAToolService: ObservableObject {
                 lastSampleTime = now
                 lastSampleBytes = downloaded
             }
-            Task { @MainActor in
-                guard let self, let idx = self.activeDownloads.firstIndex(where: { $0.id == id }) else { return }
-                self.activeDownloads[idx].downloadedBytes = downloaded
-                self.activeDownloads[idx].totalBytes = total
-                if let calculatedSpeed {
-                    self.activeDownloads[idx].speedBytesPerSec = calculatedSpeed
+            if stage == lastStage {
+                if downloaded == lastReportedBytes && total == lastReportedTotal {
+                    progressLock.unlock()
+                    return
                 }
-                self.activeDownloads[idx].percent = percent
-                self.activeDownloads[idx].stage = stage
+                if stage == "downloading" && now.timeIntervalSince(lastUIUpdateTime) < 0.25 && (total <= 0 || downloaded < total) {
+                    progressLock.unlock()
+                    return
+                }
+            }
+            lastUIUpdateTime = now
+            lastStage = stage
+            lastReportedBytes = downloaded
+            lastReportedTotal = total
+            progressLock.unlock()
+
+            Task { @MainActor in
+                guard let self,
+                      self.activeAttemptIDs[downloadId] == attemptId,
+                      let idx = self.activeDownloads.firstIndex(where: { $0.id == downloadId }) else { return }
+                let existing = self.activeDownloads[idx]
+                if existing.state == .paused || existing.state == .completed {
+                    return
+                }
+                var updated = existing
+                if downloaded > 0 {
+                    updated.downloadedBytes = max(existing.downloadedBytes, downloaded)
+                }
+                if total > 0 {
+                    updated.totalBytes = total
+                }
+                if let calculatedSpeed {
+                    updated.speedBytesPerSec = stage == "downloading" ? calculatedSpeed : 0
+                }
+                if percent > 0 {
+                    updated.percent = max(existing.percent, percent)
+                } else if updated.totalBytes > 0 && updated.downloadedBytes > 0 {
+                    updated.percent = min(1.0, Double(updated.downloadedBytes) / Double(updated.totalBytes))
+                }
+                updated.stage = stage
+                switch stage {
+                case "paused":
+                    updated.state = .paused
+                    updated.speedBytesPerSec = 0
+                case "patching_sinf":
+                    updated.state = .patching
+                case "downloading":
+                    updated.state = .downloading
+                case "completed":
+                    updated.state = .completed
+                default:
+                    if updated.state != .paused {
+                        updated.state = .preparing
+                    }
+                }
+
+                let changed = updated.state != existing.state
+                    || updated.stage != existing.stage
+                    || updated.downloadedBytes != existing.downloadedBytes
+                    || updated.totalBytes != existing.totalBytes
+                    || abs(updated.speedBytesPerSec - existing.speedBytesPerSec) >= 1.0
+                    || abs(updated.percent - existing.percent) >= 0.002
+                if changed {
+                    self.activeDownloads[idx] = updated
+                    let now = Date()
+                    let gotFirstTotal = (existing.totalBytes <= 0 && updated.totalBytes > 0)
+                    if gotFirstTotal || stage == "patching_sinf" || now.timeIntervalSince(self.lastQueuePersistTime) >= 4.0 {
+                        self.lastQueuePersistTime = now
+                        self.persistDownloadsQueue()
+                    }
+                }
             }
         }
 
@@ -425,63 +753,175 @@ final class IPAToolService: ObservableObject {
             do {
                 JITHelper.prepareStartupJITPoolIfNeeded()
                 try await ensureRuntimePrepared()
+                guard activeAttemptIDs[downloadId] == attemptId,
+                      let currentItem = activeDownloads.first(where: { $0.id == downloadId }),
+                      currentItem.isRunning else {
+                    return
+                }
                 _ = try await runBridge { errPtr in
                     client.download(
-                        downloadId,
+                        attemptId,
                         accountID: account.id,
-                        appID: app.id,
-                        bundleID: app.bundleId,
-                        appName: app.name,
-                        price: app.price,
-                        externalVersionID: externalVersionId,
-                        platformName: platform,
+                        appID: item.app.id,
+                        bundleID: item.bundleId,
+                        appName: item.appName,
+                        price: item.app.price,
+                        externalVersionID: item.externalVersionId,
+                        platformName: item.platform,
                         outputDir: outputDir,
                         purchaseIfNeeded: true,
                         listener: listener,
                         error: errPtr
                     )
                 }
+                guard activeAttemptIDs[downloadId] == attemptId else { return }
+                activeAttemptIDs.removeValue(forKey: downloadId)
                 if let idx = activeDownloads.firstIndex(where: { $0.id == downloadId }) {
                     activeDownloads[idx].percent = 1.0
                     activeDownloads[idx].speedBytesPerSec = 0
                     activeDownloads[idx].stage = "completed"
-                    activeDownloads[idx].isCompleted = true
+                    activeDownloads[idx].state = .completed
+                    activeDownloads[idx].errorMessage = nil
                 }
+                persistDownloadsQueue()
+                scheduleNextQueuedDownloads()
                 BackgroundDownloadManager.shared.updateActiveDownloadState(isActive: hasActiveDownloads)
                 BackgroundDownloadManager.shared.notifyDownloadCompleted(
-                    appName: app.name,
-                    versionLabel: versionLabel,
+                    appName: item.appName,
+                    versionLabel: item.versionLabel,
                     accountEmail: account.email
                 )
                 refreshDownloadedFiles()
             } catch {
-                DebugLogger.log("download() error (\(app.bundleId)): \(error.localizedDescription)")
+                let errText = error.localizedDescription
+                let currentAttempt = activeAttemptIDs[downloadId]
+                let isSameAttempt = (currentAttempt == attemptId)
+                let isPausedCurrent = (currentAttempt == nil && activeDownloads.first(where: { $0.id == downloadId })?.isPaused == true)
+
+                if errText.contains("download_paused") && (isSameAttempt || isPausedCurrent) {
+                    activeAttemptIDs.removeValue(forKey: downloadId)
+                    if activeDownloads.contains(where: { $0.id == downloadId }) {
+                        let persisted = (try? await runBlocking {
+                            client.getPartialDownloadBytes(outputDir, bundleID: item.bundleId, appID: item.app.id)
+                        }) ?? 0
+                        if let currentIdx = activeDownloads.firstIndex(where: { $0.id == downloadId }),
+                           activeDownloads[currentIdx].isPaused || isSameAttempt {
+                            var pausedUpdated = activeDownloads[currentIdx]
+                            pausedUpdated.state = .paused
+                            pausedUpdated.stage = "paused"
+                            pausedUpdated.speedBytesPerSec = 0
+                            pausedUpdated.errorMessage = nil
+                            if persisted > 0 {
+                                pausedUpdated.downloadedBytes = max(pausedUpdated.downloadedBytes, persisted)
+                                let total = pausedUpdated.totalBytes
+                                if total > 0 {
+                                    pausedUpdated.percent = min(1.0, Double(pausedUpdated.downloadedBytes) / Double(total))
+                                }
+                            }
+                            activeDownloads[currentIdx] = pausedUpdated
+                        }
+                    }
+                    persistDownloadsQueue()
+                    scheduleNextQueuedDownloads()
+                    BackgroundDownloadManager.shared.updateActiveDownloadState(isActive: hasActiveDownloads)
+                    return
+                }
+
+                guard isSameAttempt else { return }
+                activeAttemptIDs.removeValue(forKey: downloadId)
+                if errText.contains("download_canceled") {
+                    persistDownloadsQueue()
+                    scheduleNextQueuedDownloads()
+                    BackgroundDownloadManager.shared.updateActiveDownloadState(isActive: hasActiveDownloads)
+                    return
+                }
+
+                DebugLogger.log("download() error (\(item.bundleId)): \(errText)")
                 if let idx = activeDownloads.firstIndex(where: { $0.id == downloadId }) {
                     activeDownloads[idx].speedBytesPerSec = 0
                     activeDownloads[idx].stage = "failed"
-                    activeDownloads[idx].errorMessage = error.localizedDescription
+                    activeDownloads[idx].state = .failed
+                    activeDownloads[idx].errorMessage = errText
                 }
+                persistDownloadsQueue()
+                scheduleNextQueuedDownloads()
                 BackgroundDownloadManager.shared.updateActiveDownloadState(isActive: hasActiveDownloads)
                 BackgroundDownloadManager.shared.notifyDownloadFailed(
-                    appName: app.name,
-                    error: error.localizedDescription
+                    appName: item.appName,
+                    error: errText
                 )
             }
         }
     }
 
     func cancelDownload(id: String) {
-        client?.cancelDownload(id)
+        let removedItem = activeDownloads.first(where: { $0.id == id })
+        let attemptId = activeAttemptIDs.removeValue(forKey: id)
+        if let attemptId {
+            client?.cancelDownload(attemptId)
+        }
         activeDownloads.removeAll { $0.id == id }
+        persistDownloadsQueue()
+        scheduleNextQueuedDownloads()
         BackgroundDownloadManager.shared.updateActiveDownloadState(isActive: hasActiveDownloads)
+
+        if let item = removedItem, let client {
+            let outputDir = accountDownloadDirectory(for: item.accountEmail).path
+            workQueue.async {
+                client.cleanupPartialDownload(outputDir, bundleID: item.bundleId, appID: item.app.id)
+            }
+        }
     }
 
     func removeFinishedDownloadEntry(id: String) {
         activeDownloads.removeAll { $0.id == id }
+        persistDownloadsQueue()
     }
 
     func clearCompletedDownloads() {
-        activeDownloads.removeAll { $0.isCompleted || $0.errorMessage != nil }
+        activeDownloads.removeAll { $0.isCompleted || $0.isFailed }
+        persistDownloadsQueue()
+    }
+
+    private func persistDownloadsQueue() {
+        guard let url = downloadsQueueFileURL else { return }
+        let pending = activeDownloads.filter { !$0.isCompleted }
+        if pending.isEmpty {
+            try? FileManager.default.removeItem(at: url)
+            return
+        }
+        if let data = try? encoder.encode(pending) {
+            try? data.write(to: url, options: .atomic)
+        }
+    }
+
+    private func restoreDownloadsQueue() {
+        guard let url = downloadsQueueFileURL,
+              let data = try? Data(contentsOf: url),
+              var saved = try? decoder.decode([ActiveDownload].self, from: data) else {
+            return
+        }
+        for idx in saved.indices {
+            if saved[idx].isRunning {
+                saved[idx].state = .paused
+                saved[idx].stage = "paused"
+                saved[idx].speedBytesPerSec = 0
+            }
+            if saved[idx].totalBytes <= 0 {
+                saved[idx].totalBytes = max(0, saved[idx].app.fileSizeBytes ?? 0)
+            }
+            if saved[idx].isPaused, let client {
+                let outputDir = accountDownloadDirectory(for: saved[idx].accountEmail).path
+                let bytes = client.getPartialDownloadBytes(outputDir, bundleID: saved[idx].bundleId, appID: saved[idx].app.id)
+                if bytes > 0 {
+                    saved[idx].downloadedBytes = max(saved[idx].downloadedBytes, bytes)
+                    if saved[idx].totalBytes > 0 {
+                        saved[idx].percent = min(1.0, Double(saved[idx].downloadedBytes) / Double(saved[idx].totalBytes))
+                    }
+                }
+            }
+        }
+        self.activeDownloads = saved
     }
 
     func refreshDownloadedFiles() {
@@ -548,30 +988,283 @@ final class IPAToolService: ObservableObject {
         refreshDownloadedFiles()
     }
 
+    // MARK: - Global Toast
+
+    func showToast(
+        kind: AppToastKind,
+        icon: String,
+        title: String,
+        subtitle: String? = nil,
+        actionTitle: String? = nil,
+        durationNanoseconds: UInt64 = 3_500_000_000
+    ) {
+        toastDismissTask?.cancel()
+        let banner = AppToastBanner(
+            id: UUID(),
+            kind: kind,
+            icon: icon,
+            title: title,
+            subtitle: subtitle,
+            actionTitle: actionTitle
+        )
+        withAnimation(.spring(response: 0.34, dampingFraction: 0.84)) {
+            activeToast = banner
+        }
+        let bannerID = banner.id
+        toastDismissTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: durationNanoseconds)
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                guard let self, self.activeToast?.id == bannerID else { return }
+                self.dismissToast()
+            }
+        }
+    }
+
+    func dismissToast() {
+        toastDismissTask?.cancel()
+        toastDismissTask = nil
+        withAnimation(.easeInOut(duration: 0.26)) {
+            activeToast = nil
+        }
+    }
+
     func deleteDownloadedFile(_ file: DownloadedIPA) {
-        let parentDir = file.url.deletingLastPathComponent()
-        try? FileManager.default.removeItem(at: file.url)
-        // Clean up empty account folder
-        if parentDir != downloadsDirectory,
-           let remaining = try? FileManager.default.contentsOfDirectory(atPath: parentDir.path),
-           remaining.isEmpty {
-            try? FileManager.default.removeItem(at: parentDir)
+        deleteDownloadedFilesWithUndo([file])
+    }
+
+    func deleteDownloadedFilesWithUndo(_ files: [DownloadedIPA]) {
+        guard !files.isEmpty else { return }
+        commitPendingDeletion()
+
+        let fm = FileManager.default
+        let batchID = UUID()
+        let trashDir = fm.temporaryDirectory
+            .appendingPathComponent("undo_trash", isDirectory: true)
+            .appendingPathComponent(batchID.uuidString, isDirectory: true)
+        try? fm.createDirectory(at: trashDir, withIntermediateDirectories: true)
+
+        var movedEntries: [(originalURL: URL, trashURL: URL)] = []
+        var totalBytes: Int64 = 0
+
+        for (idx, file) in files.enumerated() {
+            let trashURL = trashDir.appendingPathComponent("\(idx)_\(file.url.lastPathComponent)")
+            do {
+                try fm.moveItem(at: file.url, to: trashURL)
+                movedEntries.append((originalURL: file.url, trashURL: trashURL))
+                totalBytes += file.size
+                let parentDir = file.url.deletingLastPathComponent()
+                if parentDir != downloadsDirectory,
+                   let remaining = try? fm.contentsOfDirectory(atPath: parentDir.path),
+                   remaining.isEmpty {
+                    try? fm.removeItem(at: parentDir)
+                }
+            } catch {
+                DebugLogger.log("deleteDownloadedFilesWithUndo move error: \(error.localizedDescription)")
+            }
+        }
+
+        guard !movedEntries.isEmpty else {
+            try? fm.removeItem(at: trashDir)
+            return
+        }
+
+        let banner = UndoDeleteBanner(id: batchID, count: movedEntries.count, totalBytes: totalBytes)
+        pendingUndoBatch = PendingDeleteBatch(id: batchID, trashDir: trashDir, entries: movedEntries)
+        withAnimation(.spring(response: 0.34, dampingFraction: 0.84)) {
+            undoDeleteBanner = banner
+        }
+        refreshDownloadedFiles()
+
+        showToast(
+            kind: .deleteUndo(count: movedEntries.count, formattedSize: banner.formattedSize),
+            icon: "trash.fill",
+            title: "Đã xóa \(movedEntries.count) file .ipa",
+            subtitle: banner.formattedSize,
+            actionTitle: "Hoàn tác",
+            durationNanoseconds: 5_000_000_000
+        )
+
+        undoCommitTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 5_000_000_000)
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                self?.commitPendingDeletion()
+            }
+        }
+    }
+
+    func undoLastDeletion() {
+        undoCommitTask?.cancel()
+        undoCommitTask = nil
+        guard let batch = pendingUndoBatch else {
+            withAnimation(.easeInOut(duration: 0.26)) {
+                undoDeleteBanner = nil
+                if case .deleteUndo = activeToast?.kind {
+                    activeToast = nil
+                }
+            }
+            return
+        }
+        let fm = FileManager.default
+        for entry in batch.entries {
+            let parentDir = entry.originalURL.deletingLastPathComponent()
+            try? fm.createDirectory(at: parentDir, withIntermediateDirectories: true)
+            if !fm.fileExists(atPath: entry.originalURL.path) {
+                try? fm.moveItem(at: entry.trashURL, to: entry.originalURL)
+            }
+        }
+        try? fm.removeItem(at: batch.trashDir)
+        pendingUndoBatch = nil
+        withAnimation(.easeInOut(duration: 0.26)) {
+            undoDeleteBanner = nil
+            if case .deleteUndo = activeToast?.kind {
+                toastDismissTask?.cancel()
+                toastDismissTask = nil
+                activeToast = nil
+            }
         }
         refreshDownloadedFiles()
     }
 
-    func deleteDownloadedFiles(forAccount accountEmail: String?) {
-        let targets = downloadedFiles.filter { accountEmail == nil || $0.accountEmail == accountEmail }
-        for file in targets {
-            try? FileManager.default.removeItem(at: file.url)
+    func commitPendingDeletion() {
+        undoCommitTask?.cancel()
+        undoCommitTask = nil
+        if let batch = pendingUndoBatch {
+            try? FileManager.default.removeItem(at: batch.trashDir)
         }
-        if let accountEmail, accountEmail != Self.uncategorizedAccountLabel {
-            let folder = downloadsDirectory.appendingPathComponent(accountEmail, isDirectory: true)
-            if let remaining = try? FileManager.default.contentsOfDirectory(atPath: folder.path), remaining.isEmpty {
-                try? FileManager.default.removeItem(at: folder)
+        pendingUndoBatch = nil
+        withAnimation(.easeInOut(duration: 0.26)) {
+            undoDeleteBanner = nil
+            if case .deleteUndo = activeToast?.kind {
+                toastDismissTask?.cancel()
+                toastDismissTask = nil
+                activeToast = nil
             }
         }
-        refreshDownloadedFiles()
+    }
+
+    func deleteDownloadedFiles(forAccount accountEmail: String?) {
+        let targets = downloadedFiles.filter { accountEmail == nil || $0.accountEmail == accountEmail }
+        deleteDownloadedFilesWithUndo(targets)
+    }
+
+    // MARK: - IPA Package Metadata & Owned Apps
+
+    func loadIPAMetadataIfNeeded(for file: DownloadedIPA) async {
+        if let cached = ipaMetaCache[file.url], cached.fileSize == file.size {
+            return
+        }
+        guard !loadingIPAMetaURLs.contains(file.url), let client else { return }
+        loadingIPAMetaURLs.insert(file.url)
+        defer { loadingIPAMetaURLs.remove(file.url) }
+
+        do {
+            let json = try await runIPAMetaBridge { errPtr in
+                client.inspectIPA(file.url.path, error: errPtr)
+            }
+            let session = try decoder.decode(InstallSession.self, from: Data(json.utf8))
+            ipaMetaCache[file.url] = IPAPackageMeta(
+                bundleId: session.bundleId,
+                version: session.version,
+                minimumOsVersion: session.minimumOsVersion,
+                fileSize: session.fileSize
+            )
+        } catch {
+            // Ignore unreadable IPA metadata on background scan
+        }
+    }
+
+    private func ownedAppsCacheURL(for accountId: String) -> URL? {
+        baseDirURL?.appendingPathComponent("owned_apps_\(accountId).json")
+    }
+
+    func loadOwnedApps(for account: AppleAccount, refresh: Bool = false) async {
+        if ownedAppsByAccount[account.id] == nil,
+           let url = ownedAppsCacheURL(for: account.id),
+           let data = try? Data(contentsOf: url),
+           let cached = try? decoder.decode(CachedOwnedApps.self, from: data) {
+            ownedAppsByAccount[account.id] = cached
+        }
+
+        if !refresh, let existing = ownedAppsByAccount[account.id], !existing.apps.isEmpty {
+            return
+        }
+
+        guard let client else {
+            ownedAppsError = "Core not initialized"
+            return
+        }
+
+        isLoadingOwnedApps = true
+        ownedAppsError = nil
+        defer { isLoadingOwnedApps = false }
+
+        do {
+            JITHelper.prepareStartupJITPoolIfNeeded()
+            try await ensureRuntimePrepared()
+            let json = try await runBridge { errPtr in
+                client.listOwnedApps(account.id, page: 1, limit: 100, platformName: "", error: errPtr)
+            }
+            let page = try decoder.decode(OwnedAppsPage.self, from: Data(json.utf8))
+            let cached = CachedOwnedApps(
+                updatedAt: Date(),
+                totalCount: page.totalCount,
+                hasMore: page.hasMore,
+                loadedPage: page.page,
+                apps: page.results
+            )
+            ownedAppsByAccount[account.id] = cached
+            if let url = ownedAppsCacheURL(for: account.id),
+               let encoded = try? encoder.encode(cached) {
+                try? encoded.write(to: url, options: .atomic)
+            }
+        } catch {
+            ownedAppsError = error.localizedDescription
+            DebugLogger.log("loadOwnedApps() error: \(error.localizedDescription)")
+        }
+    }
+
+    func loadMoreOwnedApps(for account: AppleAccount) async {
+        guard let client,
+              !isLoadingMoreOwnedApps,
+              let current = ownedAppsByAccount[account.id],
+              current.hasMore else {
+            return
+        }
+
+        isLoadingMoreOwnedApps = true
+        ownedAppsError = nil
+        defer { isLoadingMoreOwnedApps = false }
+
+        do {
+            try await ensureRuntimePrepared()
+            let nextPage = current.loadedPage + 1
+            let json = try await runBridge { errPtr in
+                client.listOwnedApps(account.id, page: nextPage, limit: 100, platformName: "", error: errPtr)
+            }
+            let page = try decoder.decode(OwnedAppsPage.self, from: Data(json.utf8))
+            var merged = current.apps
+            var seen = Set(merged.map(\.id))
+            for app in page.results where seen.insert(app.id).inserted {
+                merged.append(app)
+            }
+            let updated = CachedOwnedApps(
+                updatedAt: Date(),
+                totalCount: page.totalCount,
+                hasMore: page.hasMore,
+                loadedPage: page.page,
+                apps: merged
+            )
+            ownedAppsByAccount[account.id] = updated
+            if let url = ownedAppsCacheURL(for: account.id),
+               let encoded = try? encoder.encode(updated) {
+                try? encoded.write(to: url, options: .atomic)
+            }
+        } catch {
+            ownedAppsError = error.localizedDescription
+            DebugLogger.log("loadMoreOwnedApps() error: \(error.localizedDescription)")
+        }
     }
 
     // MARK: - Direct On-Device OTA Installer (itms-services://)
@@ -587,7 +1280,25 @@ final class IPAToolService: ObservableObject {
         installTotalBytes = file.size
         installPercent = 0
 
+        let installLock = NSLock()
+        var lastInstallUIUpdate = Date.distantPast
+        var lastReportedInstallStage = ""
+
         let listener = BridgeInstallProgressListener { [weak self] stage, sent, total, pct in
+            let isDiagnostic = stage.hasPrefix("tls_log:") || stage.hasPrefix("tls_error:")
+            if !isDiagnostic {
+                let now = Date()
+                installLock.lock()
+                let stageChanged = (stage != lastReportedInstallStage)
+                let shouldEmit = stageChanged || pct >= 1.0 || now.timeIntervalSince(lastInstallUIUpdate) >= 0.12
+                if shouldEmit {
+                    lastInstallUIUpdate = now
+                    lastReportedInstallStage = stage
+                }
+                installLock.unlock()
+                guard shouldEmit else { return }
+            }
+
             Task { @MainActor in
                 guard let self else { return }
                 if stage.hasPrefix("tls_log:") {
@@ -603,11 +1314,17 @@ final class IPAToolService: ObservableObject {
                 }
                 if stage != self.installStage {
                     DebugLogger.log("OTA install stage -> \(stage)")
+                    self.installStage = stage
                 }
-                self.installStage = stage
-                self.installSentBytes = sent
-                self.installTotalBytes = total
-                self.installPercent = pct
+                if self.installSentBytes != sent {
+                    self.installSentBytes = sent
+                }
+                if self.installTotalBytes != total {
+                    self.installTotalBytes = total
+                }
+                if abs(self.installPercent - pct) >= 0.002 || pct >= 1.0 || pct == 0 {
+                    self.installPercent = pct
+                }
             }
         }
 
@@ -714,7 +1431,7 @@ final class IPAToolService: ObservableObject {
     // MARK: - Helpers
 
     private func runBridge(_ work: @escaping (NSErrorPointer) -> String) async throws -> String {
-        try await runBlocking {
+        try await runBlocking(on: workQueue) {
             var err: NSError?
             let result = work(&err)
             if let err {
@@ -724,9 +1441,21 @@ final class IPAToolService: ObservableObject {
         }
     }
 
-    private func runBlocking<T>(_ work: @escaping () throws -> T) async throws -> T {
-        try await withCheckedThrowingContinuation { continuation in
-            workQueue.async {
+    private func runIPAMetaBridge(_ work: @escaping (NSErrorPointer) -> String) async throws -> String {
+        try await runBlocking(on: ipaMetaQueue) {
+            var err: NSError?
+            let result = work(&err)
+            if let err {
+                throw err
+            }
+            return result
+        }
+    }
+
+    private func runBlocking<T>(on queue: DispatchQueue? = nil, _ work: @escaping () throws -> T) async throws -> T {
+        let targetQueue = queue ?? workQueue
+        return try await withCheckedThrowingContinuation { continuation in
+            targetQueue.async {
                 do {
                     continuation.resume(returning: try work())
                 } catch {
@@ -735,6 +1464,12 @@ final class IPAToolService: ObservableObject {
             }
         }
     }
+}
+
+private struct PendingDeleteBatch {
+    let id: UUID
+    let trashDir: URL
+    let entries: [(originalURL: URL, trashURL: URL)]
 }
 
 private final class BridgeProgressListener: NSObject, IpatoolbridgeProgressListenerProtocol {

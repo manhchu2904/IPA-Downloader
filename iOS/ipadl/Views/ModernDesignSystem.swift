@@ -173,6 +173,15 @@ extension View {
             )
         #endif
     }
+
+    @ViewBuilder
+    func liquidGlassScrollUnclipped() -> some View {
+        if #available(iOS 17.0, *) {
+            self.scrollClipDisabled()
+        } else {
+            self
+        }
+    }
 }
 
 struct ModernCard<Content: View>: View {
@@ -382,8 +391,7 @@ struct ModernSearchBar: View {
         .onTapGesture {
             isFocused = true
         }
-        .liquidGlassCapsule(interactive: false)
-        .shadow(color: Color.black.opacity(0.05), radius: 6, x: 0, y: 2)
+        .liquidGlassCapsule(interactive: true)
     }
 }
 
@@ -474,12 +482,13 @@ struct ModernFloatingToast: View {
     let icon: String
     let title: String
     let subtitle: String?
+    var iconGradient: LinearGradient = AppTheme.emeraldGradient
     var actionTitle: String? = nil
     var action: (() -> Void)? = nil
 
     var body: some View {
         let toastContent = HStack(spacing: 12) {
-            ModernIconBadge(systemName: icon, gradient: AppTheme.emeraldGradient, size: 34, cornerRadius: 10)
+            ModernIconBadge(systemName: icon, gradient: iconGradient, size: 34, cornerRadius: 10)
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(title)
@@ -523,9 +532,9 @@ struct ModernFloatingToast: View {
                         RoundedRectangle(cornerRadius: 18, style: .continuous)
                             .stroke(Color.primary.opacity(0.08), lineWidth: 0.75)
                     )
+                    .shadow(color: Color.black.opacity(0.14), radius: 14, x: 0, y: 6)
             }
         }
-        .shadow(color: Color.black.opacity(0.14), radius: 14, x: 0, y: 6)
         .padding(.horizontal, 16)
         .padding(.bottom, 12)
     }
