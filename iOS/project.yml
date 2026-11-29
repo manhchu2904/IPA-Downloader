@@ -30,8 +30,13 @@ targets:
         OTHER_LDFLAGS:
           - "$(inherited)"
           - "-ObjC"
-          - "-Wl,-force_load,$(SRCROOT)/Frameworks/libunicorn.a"
           - "-Wl,-export_dynamic"
+        "OTHER_LDFLAGS[sdk=iphoneos*]":
+          - "$(inherited)"
+          - "-Wl,-force_load,$(SRCROOT)/Frameworks/libunicorn.a"
+        "OTHER_LDFLAGS[sdk=iphonesimulator*]":
+          - "$(inherited)"
+          - "-Wl,-force_load,$(SRCROOT)/Frameworks/libunicorn-sim.a"
         FRAMEWORK_SEARCH_PATHS:
           - "$(inherited)"
           - "$(SRCROOT)/Frameworks"

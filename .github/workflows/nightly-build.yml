@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
     inputs:
       output_format:
-        description: "Output format (.ipa, .app, or both)"
+        description: "Output format (.ipa for iOS device, .app for iOS Simulator, or both)"
         required: true
         default: "ipa"
         type: choice
@@ -72,10 +72,19 @@ jobs:
 
       - name: Cache libunicorn.a
         id: cache-unicorn
+        if: env.OUTPUT_FORMAT == 'ipa' || env.OUTPUT_FORMAT == 'both'
         uses: actions/cache@v4
         with:
           path: iOS/Frameworks/libunicorn.a
           key: unicorn-2.1.4-${{ runner.os }}-${{ runner.arch }}-Release-${{ hashFiles('scripts/patches/unicorn-ios.patch') }}
+
+      - name: Cache libunicorn-sim.a (Simulator)
+        id: cache-unicorn-sim
+        if: env.OUTPUT_FORMAT == 'app' || env.OUTPUT_FORMAT == 'both'
+        uses: actions/cache@v4
+        with:
+          path: iOS/Frameworks/libunicorn-sim.a
+          key: unicorn-2.1.4-${{ runner.os }}-${{ runner.arch }}-Simulator-Release-${{ hashFiles('scripts/patches/unicorn-ios.patch') }}
 
       - name: Install build tools (cmake, xcodegen, gomobile)
         run: |
@@ -87,7 +96,14 @@ jobs:
             brew install xcodegen
           fi
 
-          if [ "${{ steps.cache-unicorn.outputs.cache-hit }}" != "true" ] && ! command -v cmake >/dev/null 2>&1; then
+          NEED_CMAKE=0
+          if { [ "$OUTPUT_FORMAT" = "ipa" ] || [ "$OUTPUT_FORMAT" = "both" ]; } && [ "${{ steps.cache-unicorn.outputs.cache-hit }}" != "true" ]; then
+            NEED_CMAKE=1
+          fi
+          if { [ "$OUTPUT_FORMAT" = "app" ] || [ "$OUTPUT_FORMAT" = "both" ]; } && [ "${{ steps.cache-unicorn-sim.outputs.cache-hit }}" != "true" ]; then
+            NEED_CMAKE=1
+          fi
+          if [ "$NEED_CMAKE" -eq 1 ] && ! command -v cmake >/dev/null 2>&1; then
             brew install cmake
           fi
 
@@ -97,18 +113,28 @@ jobs:
             gomobile init
           fi
 
-      - name: Build libunicorn.a and Ipatoolbridge.xcframework (Release)
+      - name: Build libunicorn and Ipatoolbridge.xcframework (Release, ${{ env.OUTPUT_FORMAT }})
         env:
           USE_CACHED_UNICORN: "1"
         run: |
           chmod +x scripts/build-xcframework.sh
-          ./scripts/build-xcframework.sh
+          case "$OUTPUT_FORMAT" in
+            ipa)  TARGET="ios" ;;
+            app)  TARGET="simulator" ;;
+            both) TARGET="both" ;;
+            *)
+              echo "Unsupported OUTPUT_FORMAT: $OUTPUT_FORMAT" >&2
+              exit 1
+              ;;
+          esac
+          ./scripts/build-xcframework.sh --target "$TARGET"
 
       - name: Generate Xcode project
         working-directory: iOS
         run: xcodegen generate
 
-      - name: Build unsigned iOS app (Release, arm64)
+      - name: Build unsigned iOS app (Release, iphoneos arm64)
+        if: env.OUTPUT_FORMAT == 'ipa' || env.OUTPUT_FORMAT == 'both'
         working-directory: iOS
         run: |
           xcodebuild \
@@ -117,7 +143,7 @@ jobs:
             -configuration Release \
             -sdk iphoneos \
             -arch arm64 \
-            -derivedDataPath build \
+            -derivedDataPath build-ios \
             MARKETING_VERSION="${{ steps.version.outputs.nightly_version }}" \
             CURRENT_PROJECT_VERSION="${{ steps.version.outputs.build_number }}" \
             CODE_SIGN_IDENTITY="" \
@@ -125,22 +151,15 @@ jobs:
             CODE_SIGNING_ALLOWED=NO \
             clean build
 
-      - name: Package Nightly artifacts (${{ env.OUTPUT_FORMAT }})
+      - name: Package Nightly IPA
+        if: env.OUTPUT_FORMAT == 'ipa' || env.OUTPUT_FORMAT == 'both'
         working-directory: iOS
         run: |
-          APP_PATH="build/Build/Products/Release-iphoneos/ipadl.app"
+          APP_PATH="build-ios/Build/Products/Release-iphoneos/ipadl.app"
           codesign --force --sign - --entitlements ipadl/ipadl.entitlements --timestamp=none "$APP_PATH"
-
-          if [ "$OUTPUT_FORMAT" = "ipa" ] || [ "$OUTPUT_FORMAT" = "both" ]; then
-            mkdir -p dist/Payload
-            cp -R "$APP_PATH" dist/Payload/
-            (cd dist && zip -r "../IPADownloader-Nightly-${{ steps.version.outputs.short_sha }}.ipa" Payload)
-          fi
-
-          if [ "$OUTPUT_FORMAT" = "app" ] || [ "$OUTPUT_FORMAT" = "both" ]; then
-            mkdir -p dist/app
-            cp -R "$APP_PATH" dist/app/
-          fi
+          mkdir -p dist/Payload
+          cp -R "$APP_PATH" dist/Payload/
+          (cd dist && zip -r "../IPADownloader-Nightly-${{ steps.version.outputs.short_sha }}.ipa" Payload)
 
       - name: Upload Nightly IPA artifact
         if: env.OUTPUT_FORMAT == 'ipa' || env.OUTPUT_FORMAT == 'both'
@@ -150,10 +169,37 @@ jobs:
           path: iOS/IPADownloader-Nightly-${{ steps.version.outputs.short_sha }}.ipa
           retention-days: 14
 
-      - name: Upload Nightly APP artifact
+      - name: Build iOS Simulator app (Release, iphonesimulator arm64)
+        if: env.OUTPUT_FORMAT == 'app' || env.OUTPUT_FORMAT == 'both'
+        working-directory: iOS
+        run: |
+          xcodebuild \
+            -project ipadl.xcodeproj \
+            -scheme ipadl \
+            -configuration Release \
+            -sdk iphonesimulator \
+            -arch arm64 \
+            -derivedDataPath build-sim \
+            MARKETING_VERSION="${{ steps.version.outputs.nightly_version }}" \
+            CURRENT_PROJECT_VERSION="${{ steps.version.outputs.build_number }}" \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            clean build
+
+      - name: Package Nightly Simulator .app
+        if: env.OUTPUT_FORMAT == 'app' || env.OUTPUT_FORMAT == 'both'
+        working-directory: iOS
+        run: |
+          APP_PATH="build-sim/Build/Products/Release-iphonesimulator/ipadl.app"
+          codesign --force --sign - --timestamp=none "$APP_PATH"
+          mkdir -p dist/app
+          cp -R "$APP_PATH" dist/app/
+
+      - name: Upload Nightly Simulator APP artifact
         if: env.OUTPUT_FORMAT == 'app' || env.OUTPUT_FORMAT == 'both'
         uses: actions/upload-artifact@v6
         with:
-          name: IPADownloader-Nightly-${{ steps.version.outputs.short_sha }}-APP
+          name: IPADownloader-Nightly-${{ steps.version.outputs.short_sha }}-Simulator-APP
           path: iOS/dist/app
           retention-days: 14

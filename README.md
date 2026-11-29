@@ -9,58 +9,40 @@
   <a href="https://github.com/manhchu2904/IPA-Downloader/actions/workflows/nightly-build.yml"><img src="https://github.com/manhchu2904/IPA-Downloader/actions/workflows/nightly-build.yml/badge.svg" alt="Nightly Build" /></a>
   <a href="https://github.com/manhchu2904/IPA-Downloader/releases"><img src="https://img.shields.io/github/v/release/manhchu2904/IPA-Downloader?include_prereleases&label=Release" alt="Latest Release" /></a>
   <img src="https://img.shields.io/badge/iOS-15.0%2B-blue" alt="iOS 15.0+" />
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-green.svg" alt="License: MIT" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--2.0--only-blue.svg" alt="License: GPL-2.0-only" /></a>
 </p>
 
 <p align="center">
   <b>Tiếng Việt</b> | <a href="README_EN.md">English</a>
 </p>
 
-Ứng dụng iOS viết bằng SwiftUI giúp tìm kiếm ứng dụng, xem lịch sử phiên bản cũ, tải file `.ipa` trực tiếp từ App Store và cài thẳng lên máy mà không cần máy tính.
+Ứng dụng iOS viết bằng SwiftUI giúp tìm kiếm ứng dụng, xem lại các app đã mua, hạ cấp phiên bản cũ, tải file `.ipa` trực tiếp từ App Store và cài thẳng lên máy mà không cần máy tính.
 
-Ứng dụng nhúng lõi Go từ [`majd/ipatool`](https://github.com/majd/ipatool) qua `gomobile` cùng **Unicorn Engine 2.1.4** để xử lý chữ ký FairPlay SAP ngay trên thiết bị.
+Ứng dụng dùng lõi Go từ [`majd/ipatool`](https://github.com/majd/ipatool) qua `gomobile` cùng **Unicorn Engine 2.1.4** (chạy chế độ thông dịch TCI) để xử lý chữ ký FairPlay SAP ngay trên thiết bị.
 
 ---
 
 ## Tính năng chính
 
-- **Kết nối trực tiếp tới Apple**: Đăng nhập và tải trực tiếp từ máy chủ Apple. Thông tin tài khoản và phiên đăng nhập được lưu cục bộ trên máy, tự làm mới khi hết hạn.
-- **Xem và tải phiên bản cũ**: Tra cứu nhanh danh sách các bản cũ kèm số phiên bản hiển thị (vd: `v1.2.3`) hoặc nhập trực tiếp External Version ID để tải.
-- **Quản lý nhiều Apple ID**:
-  - Hỗ trợ đăng nhập nhiều tài khoản (có xác thực 2FA) và đổi vùng App Store nhanh.
-  - File `.ipa` tải về được chia riêng theo thư mục từng tài khoản (`Documents/IPAs/<Apple_ID>/`) để dễ quản lý và tránh nhầm bản quyền khi cài.
+- **Kết nối trực tiếp tới Apple**: Đăng nhập Apple ID (có 2FA) và tải thẳng từ máy chủ Apple. Phiên đăng nhập được lưu cục bộ trên máy và tự làm mới khi hết hạn.
+- **Tìm kiếm & Danh sách đã mua**: Tìm ứng dụng trên App Store, đổi vùng Storefront nhanh, và xem lại các app đã mua của tài khoản (kể cả app đã bị gỡ khỏi App Store).
+- **Xem và tải phiên bản cũ**: Tra cứu nhanh danh sách bản cũ kèm số phiên bản hiển thị (vd: `v1.2.3`) hoặc nhập trực tiếp External Version ID để tải.
+- **Tạm dừng / Tiếp tục & Tải nền**: Cho phép tạm dừng rồi tải tiếp phần còn dở mà không phải tải lại từ đầu, hiển thị tốc độ theo thời gian thực và vẫn chạy ổn định khi thoát ra ngoài hay khoá màn hình.
+- **Nhiều Apple ID & Sao lưu**:
+  - Hỗ trợ đăng nhập nhiều tài khoản; file `.ipa` tải về được chia riêng theo từng thư mục (`Documents/IPAs/<Apple_ID>/`) để tránh nhầm bản quyền khi cài.
+  - Hỗ trợ duyệt/nhập file `.ipa` từ ứng dụng Tệp (Files) và xuất/nhập bản sao lưu tài khoản có mã hoá (`.ipadlbackup`).
 - **Cài đặt trực tiếp vào máy (OTA)**:
   - Cài file `.ipa` ngay trong ứng dụng qua `itms-services://`, có 2 chế độ tuỳ chọn ở tab **Tài khoản**:
     1. **Trực tiếp (Khuyên dùng)**: Không cần cài chứng chỉ. Chỉ gửi thông tin cơ bản (`Bundle ID`, tên app, phiên bản, cổng cục bộ) để tạo manifest HTTPS, còn file `.ipa` truyền trực tiếp từ máy qua `http://127.0.0.1:<port>/payload.ipa`.
     2. **HTTPS Cục bộ (Thử nghiệm)**: Tự tạo chứng chỉ Root CA nội bộ (RSA-2048) trên máy để cấp manifest và `.ipa` qua HTTPS cục bộ (cần cài và bật tin cậy hồ sơ chứng chỉ trong *Cài đặt → Cài đặt chung → Giới thiệu → Cài đặt tin cậy chứng chỉ*).
-- **Tải nền ổn định**: Tiếp tục tải khi thoát ra màn hình chính hoặc khoá màn hình, hiển thị tốc độ tải theo thời gian thực và báo khi xong.
 
 ---
 
 ## Yêu cầu & Lưu ý
 
 - **Hệ điều hành**: iOS / iPadOS 15.0 trở lên.
-- **TrollStore**: Hoạt động thuận tiện nhất vì có sẵn quyền JIT và cài đặt vĩnh viễn.
-- **SideStore / AltStore / StikDebug**: Cần bật JIT (qua StikDebug, SideStore hoặc AltStore) khi sử dụng ứng dụng, vì quá trình đăng nhập, nhận bản quyền và tải `.ipa` từ Apple đều cần ký FairPlay SAP.
-
----
-
-## Cấu trúc mã nguồn
-
-```text
-.
-├── Core/
-│   ├── go.mod                        # Module Go phụ thuộc majd/ipatool/v2
-│   └── ipatoolbridge/
-│       ├── bridge.go                 # Cầu nối Go <-> Swift
-│       └── installer.go              # Máy chủ cục bộ cài đặt OTA
-├── iOS/
-│   ├── project.yml                   # Cấu hình XcodeGen
-│   └── ipadl/                        # Giao diện SwiftUI
-└── scripts/
-    ├── build-xcframework.sh          # Script build libunicorn.a và Ipatoolbridge.xcframework
-    └── patches/unicorn-ios.patch     # Bản vá Unicorn 2.1.4 cho iOS arm64
-```
+- **Cài đặt**: Không cần bật JIT — chạy được bình thường khi cài qua TrollStore, SideStore, AltStore, Sideloadly hoặc chứng chỉ cá nhân/doanh nghiệp.
+- **Build trên GitHub Actions**: Nightly Build có tuỳ chọn xuất `.ipa` (cho máy thật), `.app` (cho iOS Simulator `arm64`), hoặc cả hai.
 
 ---
 
@@ -73,7 +55,11 @@
 
 ## Giấy phép
 
-Phát hành theo giấy phép [MIT](LICENSE).
+Phát hành theo giấy phép **GNU General Public License v2.0 only (`GPL-2.0-only`)** — chỉ áp dụng phiên bản 2.0 (không kèm điều khoản "or any later version"), xem chi tiết tại [LICENSE](LICENSE). Dự án chọn `GPL-2.0-only` để tương thích khi liên kết tĩnh với **Unicorn Engine**.
+
+**Thành phần bên thứ ba:**
+- **[Unicorn Engine 2.1.4](https://github.com/unicorn-engine/unicorn)** (và bản vá trong [`scripts/patches/unicorn-ios.patch`](scripts/patches/unicorn-ios.patch)): `GPL-2.0-only`
+- **[majd/ipatool](https://github.com/majd/ipatool)**: `MIT`
 
 ## Miễn trừ trách nhiệm
 

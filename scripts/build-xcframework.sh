@@ -2,44 +2,82 @@
 set -euo pipefail
 
 # Builds:
-#   1) iOS/Frameworks/libunicorn.a  (Unicorn 2.1.4 patched for iOS arm64, required by majd/ipatool SAP signer)
+#   1) iOS/Frameworks/libunicorn.a and/or iOS/Frameworks/libunicorn-sim.a
+#      (Unicorn 2.1.4 patched for iOS / iOS Simulator arm64, required by majd/ipatool SAP signer)
 #   2) iOS/Frameworks/Ipatoolbridge.xcframework (Go core bridge bound via gomobile)
 #
 # Usage:
-#   ./scripts/build-xcframework.sh          # Release build (stripped Go symbols)
-#   ./scripts/build-xcframework.sh --debug  # Debug build (keeps C & Go debug symbols)
+#   ./scripts/build-xcframework.sh                          # Release build for iOS device (default)
+#   ./scripts/build-xcframework.sh --debug                  # Debug build (keeps C & Go debug symbols)
+#   ./scripts/build-xcframework.sh --target <ios|simulator|both>
 #
 # Must be run on macOS with Xcode Command Line Tools, Go 1.26+, cmake, and gomobile installed.
 
 DEBUG_BUILD=0
-for arg in "$@"; do
-  case "$arg" in
+TARGET_PLATFORM="ios"
+while [ "$#" -gt 0 ]; do
+  case "$1" in
     --debug|-d)
       DEBUG_BUILD=1
+      shift
+      ;;
+    --target)
+      if [ "$#" -lt 2 ]; then
+        echo "Missing value for --target" >&2
+        echo "Usage: $0 [--debug] [--target <ios|simulator|both>]" >&2
+        exit 1
+      fi
+      TARGET_PLATFORM="$2"
+      shift 2
+      ;;
+    --target=*)
+      TARGET_PLATFORM="${1#--target=}"
+      shift
       ;;
     *)
-      echo "Unknown argument: $arg" >&2
-      echo "Usage: $0 [--debug]" >&2
+      echo "Unknown argument: $1" >&2
+      echo "Usage: $0 [--debug] [--target <ios|simulator|both>]" >&2
       exit 1
       ;;
   esac
 done
 
+case "$TARGET_PLATFORM" in
+  ios)
+    BUILD_IOS=1
+    BUILD_SIM=0
+    GOMOBILE_TARGET="ios/arm64"
+    ;;
+  simulator)
+    BUILD_IOS=0
+    BUILD_SIM=1
+    GOMOBILE_TARGET="iossimulator/arm64"
+    ;;
+  both)
+    BUILD_IOS=1
+    BUILD_SIM=1
+    GOMOBILE_TARGET="ios/arm64,iossimulator/arm64"
+    ;;
+  *)
+    echo "Invalid --target: $TARGET_PLATFORM (expected ios, simulator, or both)" >&2
+    exit 1
+    ;;
+esac
+
 if [ "$DEBUG_BUILD" -eq 1 ]; then
   CMAKE_BUILD_TYPE="Debug"
   GOMOBILE_LDFLAGS=""
-  echo "==> Mode: DEBUG (keeping C & Go debug symbols)"
+  echo "==> Mode: DEBUG (keeping C & Go debug symbols), target: $TARGET_PLATFORM"
 else
   CMAKE_BUILD_TYPE="Release"
   GOMOBILE_LDFLAGS="-s -w"
-  echo "==> Mode: RELEASE"
+  echo "==> Mode: RELEASE, target: $TARGET_PLATFORM"
 fi
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 FRAMEWORKS_DIR="$ROOT_DIR/iOS/Frameworks"
 mkdir -p "$FRAMEWORKS_DIR"
 
-SDKROOT="$(xcrun --sdk iphoneos --show-sdk-path)"
 BUILD_DIR="$(mktemp -d /tmp/ipadl-build.XXXXXX)"
 cleanup() {
   if [ -f "$ROOT_DIR/Core/go.mod" ]; then
@@ -49,10 +87,56 @@ cleanup() {
 }
 trap cleanup EXIT
 
-if [ "${USE_CACHED_UNICORN:-0}" = "1" ] && [ -s "$FRAMEWORKS_DIR/libunicorn.a" ]; then
-  echo "==> [1/3] Using cached libunicorn.a ($FRAMEWORKS_DIR/libunicorn.a), skipping Unicorn build."
-else
-  echo "==> [1/3] Building patched Unicorn 2.1.4 (libunicorn.a, $CMAKE_BUILD_TYPE) for iOS arm64..."
+NEED_IOS_UNICORN=0
+if [ "$BUILD_IOS" -eq 1 ]; then
+  if [ "${USE_CACHED_UNICORN:-0}" = "1" ] && [ -s "$FRAMEWORKS_DIR/libunicorn.a" ]; then
+    echo "==> [1/3] Using cached libunicorn.a ($FRAMEWORKS_DIR/libunicorn.a), skipping iOS device Unicorn build."
+  else
+    NEED_IOS_UNICORN=1
+  fi
+fi
+
+NEED_SIM_UNICORN=0
+if [ "$BUILD_SIM" -eq 1 ]; then
+  if [ "${USE_CACHED_UNICORN:-0}" = "1" ] && [ -s "$FRAMEWORKS_DIR/libunicorn-sim.a" ]; then
+    echo "==> [1/3] Using cached libunicorn-sim.a ($FRAMEWORKS_DIR/libunicorn-sim.a), skipping iOS Simulator Unicorn build."
+  else
+    NEED_SIM_UNICORN=1
+  fi
+fi
+
+build_unicorn_lib() {
+  local sdk_name="$1"
+  local c_target="$2"
+  local build_subdir="$3"
+  local output_file="$4"
+  local sdkroot
+  sdkroot="$(xcrun --sdk "$sdk_name" --show-sdk-path)"
+
+  echo "==> [1/3] Building patched Unicorn 2.1.4 ($output_file, $CMAKE_BUILD_TYPE, $sdk_name arm64)..."
+  ARCHFLAGS='-arch arm64' cmake \
+    -S "$BUILD_DIR/unicorn-2.1.4" \
+    -B "$BUILD_DIR/$build_subdir" \
+    -DCMAKE_SYSTEM_NAME=iOS \
+    -DCMAKE_OSX_SYSROOT="$sdkroot" \
+    -DCMAKE_OSX_ARCHITECTURES=arm64 \
+    -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 \
+    -DCMAKE_C_FLAGS="-target $c_target" \
+    -DCMAKE_BUILD_TYPE="$CMAKE_BUILD_TYPE" \
+    -DBUILD_SHARED_LIBS=OFF \
+    -DUNICORN_ARCH=aarch64 \
+    -DUNICORN_INTERPRETER=ON \
+    -DUNICORN_BUILD_TESTS=OFF \
+    -DUNICORN_INSTALL=OFF
+
+  grep -Eq '^UNICORN_INTERPRETER:BOOL=ON$' "$BUILD_DIR/$build_subdir/CMakeCache.txt"
+
+  cmake --build "$BUILD_DIR/$build_subdir" --parallel "$(sysctl -n hw.ncpu)"
+  cp "$BUILD_DIR/$build_subdir/libunicorn.a" "$output_file"
+}
+
+if [ "$NEED_IOS_UNICORN" -eq 1 ] || [ "$NEED_SIM_UNICORN" -eq 1 ]; then
+  echo "==> [1/3] Fetching and patching Unicorn 2.1.4..."
   UNICORN_TAR="$BUILD_DIR/unicorn-2.1.4.tar.gz"
   curl -fL --retry 3 \
     https://github.com/unicorn-engine/unicorn/archive/refs/tags/2.1.4.tar.gz \
@@ -62,25 +146,12 @@ else
 
   patch -d "$BUILD_DIR/unicorn-2.1.4" -p1 < "$ROOT_DIR/scripts/patches/unicorn-ios.patch"
 
-  ARCHFLAGS='-arch arm64' cmake \
-    -S "$BUILD_DIR/unicorn-2.1.4" \
-    -B "$BUILD_DIR/unicorn-build" \
-    -DCMAKE_SYSTEM_NAME=iOS \
-    -DCMAKE_OSX_SYSROOT="$SDKROOT" \
-    -DCMAKE_OSX_ARCHITECTURES=arm64 \
-    -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 \
-    -DCMAKE_C_FLAGS='-target arm64-apple-ios15.0' \
-    -DCMAKE_BUILD_TYPE="$CMAKE_BUILD_TYPE" \
-    -DBUILD_SHARED_LIBS=OFF \
-    -DUNICORN_ARCH=aarch64 \
-    -DUNICORN_INTERPRETER=ON \
-    -DUNICORN_BUILD_TESTS=OFF \
-    -DUNICORN_INSTALL=OFF
-
-  grep -Eq '^UNICORN_INTERPRETER:BOOL=ON$' "$BUILD_DIR/unicorn-build/CMakeCache.txt"
-
-  cmake --build "$BUILD_DIR/unicorn-build" --parallel "$(sysctl -n hw.ncpu)"
-  cp "$BUILD_DIR/unicorn-build/libunicorn.a" "$FRAMEWORKS_DIR/libunicorn.a"
+  if [ "$NEED_IOS_UNICORN" -eq 1 ]; then
+    build_unicorn_lib iphoneos arm64-apple-ios15.0 unicorn-build-ios "$FRAMEWORKS_DIR/libunicorn.a"
+  fi
+  if [ "$NEED_SIM_UNICORN" -eq 1 ]; then
+    build_unicorn_lib iphonesimulator arm64-apple-ios15.0-simulator unicorn-build-sim "$FRAMEWORKS_DIR/libunicorn-sim.a"
+  fi
 fi
 
 echo "==> [2/3] Syncing Core Go dependencies with latest majd/ipatool/v2..."
@@ -923,23 +994,28 @@ PYEOF
 go mod edit -replace "github.com/majd/ipatool/v2=$IPATOOL_PATCH_DIR"
 
 
-echo "==> [3/3] Building Ipatoolbridge.xcframework via gomobile..."
+echo "==> [3/3] Building Ipatoolbridge.xcframework ($GOMOBILE_TARGET) via gomobile..."
 rm -rf "$FRAMEWORKS_DIR/Ipatoolbridge.xcframework"
 if [ -n "$GOMOBILE_LDFLAGS" ]; then
   gomobile bind \
-    -target=ios/arm64 \
+    -target="$GOMOBILE_TARGET" \
     -iosversion=15.0 \
     -ldflags="$GOMOBILE_LDFLAGS" \
     -o "$FRAMEWORKS_DIR/Ipatoolbridge.xcframework" \
     ./ipatoolbridge
 else
   gomobile bind \
-    -target=ios/arm64 \
+    -target="$GOMOBILE_TARGET" \
     -iosversion=15.0 \
     -o "$FRAMEWORKS_DIR/Ipatoolbridge.xcframework" \
     ./ipatoolbridge
 fi
 
-echo "==> Done! Outputs ($CMAKE_BUILD_TYPE):"
-echo "    - $FRAMEWORKS_DIR/libunicorn.a"
+echo "==> Done! Outputs ($CMAKE_BUILD_TYPE, target: $TARGET_PLATFORM):"
+if [ "$BUILD_IOS" -eq 1 ]; then
+  echo "    - $FRAMEWORKS_DIR/libunicorn.a"
+fi
+if [ "$BUILD_SIM" -eq 1 ]; then
+  echo "    - $FRAMEWORKS_DIR/libunicorn-sim.a"
+fi
 echo "    - $FRAMEWORKS_DIR/Ipatoolbridge.xcframework"
