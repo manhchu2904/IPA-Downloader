@@ -342,63 +342,48 @@ struct ModernSecondaryButtonStyle: ButtonStyle {
 struct ModernSearchBar: View {
     @Binding var text: String
     let prompt: String
-    var isActive: Bool = false
     var onSubmit: (() -> Void)? = nil
     var onClear: (() -> Void)? = nil
 
     @FocusState private var isFocused: Bool
 
-    private var showCancelButton: Bool {
-        isFocused || !text.isEmpty || isActive
-    }
-
     var body: some View {
-        LiquidGlassGroup(spacing: 10) {
-            HStack(spacing: 10) {
-                HStack(spacing: 8) {
-                    Image(systemName: "magnifyingglass")
-                        .font(.subheadline.weight(.medium))
-                        .foregroundColor(.secondary)
+        HStack(spacing: 8) {
+            Image(systemName: "magnifyingglass")
+                .font(.subheadline.weight(.medium))
+                .foregroundColor(.secondary)
 
-                    TextField(prompt, text: $text)
+            TextField(prompt, text: $text)
+                .font(.subheadline)
+                .focused($isFocused)
+                .submitLabel(.search)
+                .autocapitalization(.none)
+                .disableAutocorrection(true)
+                .onSubmit {
+                    onSubmit?()
+                }
+
+            if !text.isEmpty {
+                Button {
+                    text = ""
+                    isFocused = false
+                    onClear?()
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
                         .font(.subheadline)
-                        .focused($isFocused)
-                        .submitLabel(.search)
-                        .autocapitalization(.none)
-                        .disableAutocorrection(true)
-                        .onSubmit {
-                            onSubmit?()
-                        }
+                        .foregroundColor(.secondary)
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 10)
-                .contentShape(Capsule())
-                .onTapGesture {
-                    isFocused = true
-                }
-                .liquidGlassCapsule(interactive: false)
-                .shadow(color: Color.black.opacity(0.05), radius: 6, x: 0, y: 2)
-
-                if showCancelButton {
-                    Button {
-                        text = ""
-                        isFocused = false
-                        onClear?()
-                    } label: {
-                        Image(systemName: "xmark")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundColor(.primary)
-                            .frame(width: 38, height: 38)
-                            .contentShape(Circle())
-                            .liquidGlassCircle(interactive: true)
-                            .shadow(color: Color.black.opacity(0.05), radius: 6, x: 0, y: 2)
-                    }
-                    .buttonStyle(.plain)
-                    .transition(.scale.combined(with: .opacity))
-                }
+                .buttonStyle(.plain)
             }
-            .animation(.easeInOut(duration: 0.2), value: showCancelButton)
         }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .contentShape(Capsule())
+        .onTapGesture {
+            isFocused = true
+        }
+        .liquidGlassCapsule(interactive: false)
+        .shadow(color: Color.black.opacity(0.05), radius: 6, x: 0, y: 2)
     }
 }
 

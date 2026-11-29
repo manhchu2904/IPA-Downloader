@@ -94,7 +94,6 @@ struct SearchView: View {
                 ModernSearchBar(
                     text: $query,
                     prompt: "Tên app, Bundle ID, App ID hoặc link App Store...",
-                    isActive: !results.isEmpty || errorMessage != nil || isSearching,
                     onSubmit: { runSearch() },
                     onClear: { clearSearchResults() }
                 )

@@ -64,8 +64,11 @@ ARCHFLAGS='-arch arm64' cmake \
   -DCMAKE_BUILD_TYPE="$CMAKE_BUILD_TYPE" \
   -DBUILD_SHARED_LIBS=OFF \
   -DUNICORN_ARCH=aarch64 \
+  -DUNICORN_INTERPRETER=ON \
   -DUNICORN_BUILD_TESTS=OFF \
   -DUNICORN_INSTALL=OFF
+
+grep -Eq '^UNICORN_INTERPRETER:BOOL=ON$' "$BUILD_DIR/unicorn-build/CMakeCache.txt"
 
 cmake --build "$BUILD_DIR/unicorn-build" --parallel "$(sysctl -n hw.ncpu)"
 cp "$BUILD_DIR/unicorn-build/libunicorn.a" "$FRAMEWORKS_DIR/libunicorn.a"

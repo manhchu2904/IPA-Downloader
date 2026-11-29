@@ -56,10 +56,12 @@ struct DownloadsView: View {
 
                 ScrollView {
                     VStack(spacing: 16) {
-                        ModernSearchBar(
-                            text: $searchText,
-                            prompt: "Tìm kiếm file .ipa hoặc Apple ID..."
-                        )
+                        LiquidGlassGroup(spacing: 8) {
+                            ModernSearchBar(
+                                text: $searchText,
+                                prompt: "Tìm kiếm file .ipa hoặc Apple ID..."
+                            )
+                        }
 
                         if !service.activeDownloads.isEmpty {
                             activeDownloadsSection

@@ -7,10 +7,6 @@ struct AccountsView: View {
     @State private var showDebugLog = false
     @State private var errorAlert: String?
     @State private var accountToRemove: AppleAccount?
-    @State private var jitEnabled = JITHelper.isJITEnabled()
-    @State private var jitBadgeText = JITHelper.activeModeBadgeText()
-    @State private var jitDetailText = JITHelper.activeModeDetailText()
-    @State private var jitMechanismSummary = JITHelper.activeMechanismSummary(iosVersion: UIDevice.current.systemVersion)
     @AppStorage("otaUseLocalHTTPS") private var otaUseLocalHTTPS = false
 
     var body: some View {
@@ -40,7 +36,6 @@ struct AccountsView: View {
                         }
 
                         accountsSection
-                        jitStatusSection
                         otaSettingsSection
                         aboutSection
                     }
@@ -68,13 +63,11 @@ struct AccountsView: View {
                 DebugLogView()
             }
             .onAppear {
-                refreshJITState()
                 Task {
                     await service.refreshLocalCATrustState()
                 }
             }
             .onReceive(NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)) { _ in
-                refreshJITState()
                 Task {
                     await service.refreshLocalCATrustState()
                 }
@@ -229,87 +222,6 @@ struct AccountsView: View {
         }
     }
 
-    private var jitStatusSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            ModernSectionHeader(title: "Trạng thái JIT (Unicorn SAP)")
-
-            ModernCard(padding: 0, cornerRadius: 16) {
-                VStack(spacing: 0) {
-                    HStack(spacing: 12) {
-                        ModernIconBadge(
-                            systemName: jitEnabled ? "checkmark.shield.fill" : "exclamationmark.triangle.fill",
-                            gradient: jitEnabled ? AppTheme.emeraldGradient : AppTheme.amberGradient,
-                            size: 36,
-                            cornerRadius: 10
-                        )
-
-                        VStack(alignment: .leading, spacing: 3) {
-                            HStack(spacing: 6) {
-                                Text(jitEnabled ? "JIT đang bật" : "JIT chưa được bật")
-                                    .font(.subheadline)
-                                    .fontWeight(.semibold)
-                                ModernStatusPill(
-                                    text: jitBadgeText,
-                                    color: jitEnabled ? .green : .orange
-                                )
-                            }
-                            Text("Flags: \(JITHelper.codeSigningFlagsHex()) • \(jitDetailText)")
-                                .font(.caption2)
-                                .foregroundColor(.secondary)
-                        }
-
-                        Spacer(minLength: 6)
-
-                        Button {
-                            refreshJITState()
-                        } label: {
-                            Image(systemName: "arrow.clockwise")
-                                .font(.caption.weight(.semibold))
-                                .foregroundColor(.accentColor)
-                                .frame(width: 30, height: 30)
-                                .background(Color.accentColor.opacity(0.12))
-                                .clipShape(Circle())
-                        }
-                        .buttonStyle(.plain)
-                    }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 12)
-
-                    if !jitEnabled {
-                        Divider().padding(.leading, 62)
-                        Text("Hãy mở IPA Downloader qua StikDebug (hoặc TrollStore) để bật JIT khi đăng nhập và tải file .ipa.")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 10)
-                    }
-
-                    Divider().padding(.leading, 62)
-
-                    Button {
-                        showDebugLog = true
-                    } label: {
-                        HStack(spacing: 12) {
-                            ModernIconBadge(systemName: "terminal.fill", gradient: AppTheme.slateGradient, size: 30, cornerRadius: 8)
-                            Text("Xem / Copy Debug Log")
-                                .font(.subheadline)
-                                .foregroundColor(.primary)
-                            Spacer()
-                            Image(systemName: "chevron.right")
-                                .font(.caption.weight(.semibold))
-                                .foregroundColor(.secondary.opacity(0.6))
-                        }
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 11)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-        }
-    }
-
     private var otaSettingsSection: some View {
         VStack(alignment: .leading, spacing: 8) {
             ModernSectionHeader(title: "Cài đặt gói .ipa (OTA)")
@@ -437,12 +349,24 @@ struct AccountsView: View {
                     Divider().padding(.leading, 56)
                     infoRow(icon: "cpu", gradient: AppTheme.purpleGradient, title: "Core Engine", value: "ipatool • Unicorn 2.1.4")
                     Divider().padding(.leading, 56)
-                    infoRow(
-                        icon: "memorychip",
-                        gradient: jitEnabled ? AppTheme.emeraldGradient : AppTheme.slateGradient,
-                        title: "Cơ chế JIT",
-                        value: jitMechanismSummary
-                    )
+                    Button {
+                        showDebugLog = true
+                    } label: {
+                        HStack(spacing: 12) {
+                            ModernIconBadge(systemName: "terminal.fill", gradient: AppTheme.slateGradient, size: 30, cornerRadius: 8)
+                            Text("Xem / Copy Debug Log")
+                                .font(.subheadline)
+                                .foregroundColor(.primary)
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.caption.weight(.semibold))
+                                .foregroundColor(.secondary.opacity(0.6))
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 11)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
 
                     if let repoURL = URL(string: "https://github.com/manhchu2904/IPA-Downloader") {
                         Divider().padding(.leading, 56)
@@ -539,14 +463,6 @@ struct AccountsView: View {
         }
     }
 
-    private func refreshJITState() {
-        JITHelper.prepareStartupJITPoolIfNeeded()
-        jitEnabled = JITHelper.isJITEnabled()
-        jitBadgeText = JITHelper.activeModeBadgeText()
-        jitDetailText = JITHelper.activeModeDetailText()
-        jitMechanismSummary = JITHelper.activeMechanismSummary(iosVersion: UIDevice.current.systemVersion)
-    }
-
     private func openLocalCACertInSafari() {
         Task {
             do {
@@ -609,19 +525,6 @@ private struct AddAccountSheet: View {
                                 .padding(.horizontal, 20)
                         }
                         .padding(.top, 8)
-
-                        if !JITHelper.isJITEnabled() {
-                            ModernCard(padding: 13, cornerRadius: 14) {
-                                HStack(spacing: 10) {
-                                    Image(systemName: "exclamationmark.triangle.fill")
-                                        .foregroundColor(.orange)
-                                    Text("JIT chưa bật — bấm Đăng nhập có thể bị văng app. Hãy mở IPA Downloader qua StikDebug trước.")
-                                        .foregroundColor(.orange)
-                                        .font(.caption)
-                                    Spacer()
-                                }
-                            }
-                        }
 
                         ModernCard(padding: 0, cornerRadius: 16) {
                             VStack(spacing: 0) {
