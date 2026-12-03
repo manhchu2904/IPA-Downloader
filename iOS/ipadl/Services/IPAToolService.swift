@@ -17,7 +17,7 @@ final class IPAToolService: ObservableObject {
     @Published var isLoadingOwnedApps: Bool = false
     @Published var isLoadingMoreOwnedApps: Bool = false
     @Published var ownedAppsError: String?
-    @Published var undoDeleteBanner: UndoDeleteBanner?
+    var undoDeleteBanner: UndoDeleteBanner?
     @Published var activeToast: AppToastBanner?
     @Published var isBottomSelectionBarVisible: Bool = false
     @Published var activeInstallSession: InstallSession?
@@ -31,8 +31,11 @@ final class IPAToolService: ObservableObject {
     @Published var initError: String?
     @Published var pendingFileToInstall: DownloadedIPA?
     @Published var pendingBackupImportURL: URL?
+    @Published var vaultStorageMode: VaultKeyStorageMode = .iosKeychain
+    @Published var corruptedAccountIDs: [String] = []
 
     private var client: IpatoolbridgeClient?
+    private var vaultKeyHex: String = ""
     // Concurrent queue so long-running downloads never block search, login, or version lookups.
     private let workQueue = DispatchQueue(label: "com.ipadl.ipatool.work", qos: .userInitiated, attributes: .concurrent)
     // Serial utility queue so background IPA unzipping/inspection never spikes CPU or I/O.
@@ -46,6 +49,7 @@ final class IPAToolService: ObservableObject {
     private var loadingIPAMetaURLs: Set<URL> = []
     private var activeAttemptIDs: [String: String] = [:]
     private var pendingUndoBatch: PendingDeleteBatch?
+    private var pendingUndoToastID: UUID?
     private var undoCommitTask: Task<Void, Never>?
     private var toastDismissTask: Task<Void, Never>?
     private var isRuntimePrepared = false
@@ -73,6 +77,11 @@ final class IPAToolService: ObservableObject {
             let baseDir = appSupport.appendingPathComponent("IPADownloaderCore", isDirectory: true)
             try FileManager.default.createDirectory(at: baseDir, withIntermediateDirectories: true)
             self.baseDirURL = baseDir
+            AccountVaultKeyManager.protectCoreDirectories(baseDir: baseDir)
+
+            let vaultResolution = AccountVaultKeyManager.loadOrCreateMasterKey(baseDir: baseDir)
+            self.vaultKeyHex = vaultResolution.hexKey
+            self.vaultStorageMode = vaultResolution.mode
 
             let staleTrash = FileManager.default.temporaryDirectory.appendingPathComponent("undo_trash", isDirectory: true)
             try? FileManager.default.removeItem(at: staleTrash)
@@ -94,7 +103,7 @@ final class IPAToolService: ObservableObject {
             }
 
             var err: NSError?
-            guard let initialized = IpatoolbridgeNewClient(baseDir.path, &err) else {
+            guard let initialized = IpatoolbridgeNewClientWithKey(baseDir.path, vaultResolution.hexKey, &err) else {
                 throw err ?? NSError(domain: "IPADownloader", code: -1, userInfo: [NSLocalizedDescriptionKey: "Failed to initialize Go core"])
             }
             self.client = initialized
@@ -171,6 +180,26 @@ final class IPAToolService: ObservableObject {
         } catch {
             self.accounts = []
         }
+
+        if let corruptedJSON = try? await runBridge({ errPtr in
+            client.listCorruptedAccounts(errPtr)
+        }),
+           let corrupted = try? decoder.decode([String].self, from: Data(corruptedJSON.utf8)) {
+            self.corruptedAccountIDs = corrupted
+        } else {
+            self.corruptedAccountIDs = []
+        }
+    }
+
+    func removeCorruptedAccountSessions() async {
+        guard let client, !corruptedAccountIDs.isEmpty else { return }
+        let ids = corruptedAccountIDs
+        for id in ids {
+            try? await runBlocking {
+                try client.removeAccount(id)
+            }
+        }
+        await refreshAccounts()
     }
 
     func login(email: String, password: String, authCode: String) async throws -> LoginResponse {
@@ -247,7 +276,7 @@ final class IPAToolService: ObservableObject {
     }
 
     func exportAccountsBackup(password: String, includePasswords: Bool) throws -> URL {
-        guard let baseDirURL else {
+        guard let baseDirURL, let client else {
             throw NSError(domain: "IPADownloader", code: -1, userInfo: [NSLocalizedDescriptionKey: "Core not initialized"])
         }
         guard !accounts.isEmpty else {
@@ -264,16 +293,16 @@ final class IPAToolService: ObservableObject {
 
         var entries: [AccountBackupEntry] = []
         for account in accounts {
-            let accDir = baseDirURL
-                .appendingPathComponent("accounts", isDirectory: true)
-                .appendingPathComponent(account.id, isDirectory: true)
-            let keychainURL = accDir.appendingPathComponent("keychain.json")
-            guard let rawKeychain = try? Data(contentsOf: keychainURL), !rawKeychain.isEmpty else {
+            var exportErr: NSError?
+            let rawJSON = client.exportAccountRawFiles(account.id, error: &exportErr)
+            guard exportErr == nil,
+                  let rawPayload = try? decoder.decode(AccountRawFilesPayload.self, from: Data(rawJSON.utf8)),
+                  let rawKeychain = Data(base64Encoded: rawPayload.keychainB64),
+                  !rawKeychain.isEmpty else {
                 continue
             }
             let exportedKeychain = includePasswords ? rawKeychain : Self.stripPasswordsFromKeychainJSON(rawKeychain)
-            let cookiesURL = accDir.appendingPathComponent("cookies.json")
-            let cookiesData = try? Data(contentsOf: cookiesURL)
+            let cookiesData = rawPayload.cookiesB64.flatMap { Data(base64Encoded: $0) }
             let ownedCacheData = ownedAppsCacheURL(for: account.id).flatMap { try? Data(contentsOf: $0) }
 
             entries.append(
@@ -386,22 +415,20 @@ final class IPAToolService: ObservableObject {
             try mac.write(to: macURL, atomically: true, encoding: .utf8)
         }
 
+        var err: NSError?
+        guard let reinitialized = IpatoolbridgeNewClientWithKey(baseDirURL.path, vaultKeyHex, &err) else {
+            throw err ?? NSError(domain: "IPADownloader", code: -1, userInfo: [NSLocalizedDescriptionKey: "Không thể nạp lại Go core sau khi nhập tài khoản."])
+        }
+
         var importedCount = 0
         for entry in payload.accounts {
             let safeID = Self.sanitizeAccountFolderID(entry.id)
             guard !safeID.isEmpty, !entry.keychainData.isEmpty else { continue }
 
-            let accDir = baseDirURL
-                .appendingPathComponent("accounts", isDirectory: true)
-                .appendingPathComponent(safeID, isDirectory: true)
-            try fm.createDirectory(at: accDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-
-            let keychainURL = accDir.appendingPathComponent("keychain.json")
-            try entry.keychainData.write(to: keychainURL, options: .atomic)
-
-            if let cookiesData = entry.cookiesData {
-                let cookiesURL = accDir.appendingPathComponent("cookies.json")
-                try cookiesData.write(to: cookiesURL, options: .atomic)
+            let keychainB64 = entry.keychainData.base64EncodedString()
+            let cookiesB64 = entry.cookiesData?.base64EncodedString() ?? ""
+            try await runBlocking {
+                try reinitialized.importAccountRawFiles(safeID, keychainB64: keychainB64, cookiesB64: cookiesB64)
             }
 
             if let ownedData = entry.ownedAppsCacheData,
@@ -412,10 +439,7 @@ final class IPAToolService: ObservableObject {
             importedCount += 1
         }
 
-        var err: NSError?
-        guard let reinitialized = IpatoolbridgeNewClient(baseDirURL.path, &err) else {
-            throw err ?? NSError(domain: "IPADownloader", code: -1, userInfo: [NSLocalizedDescriptionKey: "Không thể nạp lại Go core sau khi nhập tài khoản."])
-        }
+        AccountVaultKeyManager.protectCoreDirectories(baseDir: baseDirURL)
         self.client = reinitialized
         self.isRuntimePrepared = false
         self.prepareTask = nil
@@ -1355,15 +1379,18 @@ final class IPAToolService: ObservableObject {
 
     // MARK: - Global Toast
 
+    @discardableResult
     func showToast(
         kind: AppToastKind,
         icon: String,
         title: String,
         subtitle: String? = nil,
         actionTitle: String? = nil,
-        durationNanoseconds: UInt64 = 3_500_000_000
-    ) {
+        durationNanoseconds: UInt64 = 3_500_000_000,
+        autoDismiss: Bool = true
+    ) -> UUID {
         toastDismissTask?.cancel()
+        toastDismissTask = nil
         let banner = AppToastBanner(
             id: UUID(),
             kind: kind,
@@ -1376,19 +1403,23 @@ final class IPAToolService: ObservableObject {
             activeToast = banner
         }
         let bannerID = banner.id
-        toastDismissTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: durationNanoseconds)
-            guard !Task.isCancelled else { return }
-            await MainActor.run {
-                guard let self, self.activeToast?.id == bannerID else { return }
-                self.dismissToast()
+        if autoDismiss {
+            toastDismissTask = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: durationNanoseconds)
+                guard !Task.isCancelled else { return }
+                await MainActor.run {
+                    guard let self, self.activeToast?.id == bannerID else { return }
+                    self.dismissToast()
+                }
             }
         }
+        return bannerID
     }
 
     func dismissToast() {
         toastDismissTask?.cancel()
         toastDismissTask = nil
+        guard activeToast != nil else { return }
         withAnimation(.easeInOut(duration: 0.26)) {
             activeToast = nil
         }
@@ -1400,7 +1431,7 @@ final class IPAToolService: ObservableObject {
 
     func deleteDownloadedFilesWithUndo(_ files: [DownloadedIPA]) {
         guard !files.isEmpty else { return }
-        commitPendingDeletion()
+        commitPendingDeletion(dismissToast: false)
 
         let fm = FileManager.default
         let batchID = UUID()
@@ -1436,25 +1467,25 @@ final class IPAToolService: ObservableObject {
 
         let banner = UndoDeleteBanner(id: batchID, count: movedEntries.count, totalBytes: totalBytes)
         pendingUndoBatch = PendingDeleteBatch(id: batchID, trashDir: trashDir, entries: movedEntries)
-        withAnimation(.spring(response: 0.34, dampingFraction: 0.84)) {
-            undoDeleteBanner = banner
-        }
+        undoDeleteBanner = banner
         refreshDownloadedFiles()
 
-        showToast(
+        let toastID = showToast(
             kind: .deleteUndo(count: movedEntries.count, formattedSize: banner.formattedSize),
             icon: "trash.fill",
             title: "Đã xóa \(movedEntries.count) file .ipa",
             subtitle: banner.formattedSize,
             actionTitle: "Hoàn tác",
-            durationNanoseconds: 5_000_000_000
+            durationNanoseconds: 5_000_000_000,
+            autoDismiss: false
         )
+        pendingUndoToastID = toastID
 
         undoCommitTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: 5_000_000_000)
             guard !Task.isCancelled else { return }
             await MainActor.run {
-                self?.commitPendingDeletion()
+                self?.commitPendingDeletion(dismissToast: true)
             }
         }
     }
@@ -1462,12 +1493,15 @@ final class IPAToolService: ObservableObject {
     func undoLastDeletion() {
         undoCommitTask?.cancel()
         undoCommitTask = nil
+        let targetToastID = pendingUndoToastID
+        pendingUndoToastID = nil
+
         guard let batch = pendingUndoBatch else {
-            withAnimation(.easeInOut(duration: 0.26)) {
-                undoDeleteBanner = nil
-                if case .deleteUndo = activeToast?.kind {
-                    activeToast = nil
-                }
+            undoDeleteBanner = nil
+            if let targetToastID, activeToast?.id == targetToastID {
+                dismissToast()
+            } else if case .deleteUndo = activeToast?.kind {
+                dismissToast()
             }
             return
         }
@@ -1481,31 +1515,32 @@ final class IPAToolService: ObservableObject {
         }
         try? fm.removeItem(at: batch.trashDir)
         pendingUndoBatch = nil
-        withAnimation(.easeInOut(duration: 0.26)) {
-            undoDeleteBanner = nil
-            if case .deleteUndo = activeToast?.kind {
-                toastDismissTask?.cancel()
-                toastDismissTask = nil
-                activeToast = nil
-            }
-        }
+        undoDeleteBanner = nil
         refreshDownloadedFiles()
+
+        if let targetToastID, activeToast?.id == targetToastID {
+            dismissToast()
+        } else if case .deleteUndo = activeToast?.kind {
+            dismissToast()
+        }
     }
 
-    func commitPendingDeletion() {
+    func commitPendingDeletion(dismissToast shouldDismissToast: Bool = true) {
         undoCommitTask?.cancel()
         undoCommitTask = nil
         if let batch = pendingUndoBatch {
             try? FileManager.default.removeItem(at: batch.trashDir)
         }
         pendingUndoBatch = nil
-        withAnimation(.easeInOut(duration: 0.26)) {
-            undoDeleteBanner = nil
-            if case .deleteUndo = activeToast?.kind {
-                toastDismissTask?.cancel()
-                toastDismissTask = nil
-                activeToast = nil
-            }
+        let targetToastID = pendingUndoToastID
+        if shouldDismissToast {
+            pendingUndoToastID = nil
+        }
+        undoDeleteBanner = nil
+        if shouldDismissToast,
+           let targetToastID,
+           activeToast?.id == targetToastID {
+            dismissToast()
         }
     }
 
@@ -1869,6 +1904,11 @@ private final class BridgeInstallProgressListener: NSObject, IpatoolbridgeInstal
     func onInstallProgress(_ stage: String?, sentBytes: Int64, totalBytes: Int64, percent: Double) {
         handler(stage ?? "ready", sentBytes, totalBytes, percent)
     }
+}
+
+private struct AccountRawFilesPayload: Decodable {
+    let keychainB64: String
+    let cookiesB64: String?
 }
 
 private struct PublicVersionHistoryResponse: Decodable {

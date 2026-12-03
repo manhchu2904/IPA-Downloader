@@ -173,6 +173,66 @@ struct AccountsView: View {
                 trailing: service.accounts.isEmpty ? nil : "\(service.accounts.count) tài khoản"
             )
 
+            if !service.corruptedAccountIDs.isEmpty {
+                ModernCard(padding: 14, cornerRadius: 16) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack(alignment: .top, spacing: 10) {
+                            ModernIconBadge(
+                                systemName: "exclamationmark.lock.fill",
+                                gradient: AppTheme.amberGradient,
+                                size: 34,
+                                cornerRadius: 10
+                            )
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("Không thể giải mã \(service.corruptedAccountIDs.count) phiên tài khoản")
+                                    .font(.subheadline)
+                                    .fontWeight(.semibold)
+                                    .foregroundColor(.orange)
+                                Text("Khóa bảo mật cục bộ đã thay đổi (ví dụ sau khi cài lại bằng chứng chỉ ký khác). Hãy đăng nhập lại hoặc xóa phiên lỗi.")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                            }
+                        }
+
+                        HStack(spacing: 10) {
+                            Button {
+                                showAddSheet = true
+                            } label: {
+                                Text("Đăng nhập lại")
+                                    .font(.caption.weight(.bold))
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 8)
+                                    .background(Color.accentColor)
+                                    .foregroundColor(.white)
+                                    .clipShape(Capsule())
+                            }
+                            .buttonStyle(.plain)
+
+                            Button {
+                                Task {
+                                    let count = service.corruptedAccountIDs.count
+                                    await service.removeCorruptedAccountSessions()
+                                    service.showToast(
+                                        kind: .info,
+                                        icon: "trash.fill",
+                                        title: "Đã xóa \(count) phiên tài khoản lỗi"
+                                    )
+                                }
+                            } label: {
+                                Text("Xóa phiên lỗi")
+                                    .font(.caption.weight(.bold))
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 8)
+                                    .background(Color.red.opacity(0.14))
+                                    .foregroundColor(.red)
+                                    .clipShape(Capsule())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+            }
+
             if service.accounts.isEmpty {
                 ModernCard(padding: 18, cornerRadius: 18) {
                     ModernEmptyState(
@@ -195,10 +255,16 @@ struct AccountsView: View {
                 }
             }
 
-            Text("Thông tin đăng nhập được lưu cục bộ trong Keychain trên thiết bị và chỉ giao tiếp trực tiếp với máy chủ Apple.")
-                .font(.caption)
-                .foregroundColor(.secondary)
-                .padding(.horizontal, 6)
+            HStack(alignment: .top, spacing: 6) {
+                Image(systemName: service.vaultStorageMode.iconName)
+                    .font(.caption)
+                    .foregroundColor(.green)
+                    .padding(.top, 1)
+                Text(service.vaultStorageMode.detailText)
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+            }
+            .padding(.horizontal, 6)
         }
     }
 

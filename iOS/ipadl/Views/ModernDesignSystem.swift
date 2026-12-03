@@ -488,6 +488,7 @@ struct ModernFloatingToast: View {
     var onDismiss: (() -> Void)? = nil
 
     @State private var dragOffset: CGFloat = 0
+    @State private var isDismissing: Bool = false
 
     var body: some View {
         let toastContent = HStack(spacing: 12) {
@@ -528,6 +529,7 @@ struct ModernFloatingToast: View {
             if #available(iOS 26.0, *) {
                 toastContent
                     .liquidGlassRoundedRect(cornerRadius: 20, interactive: false)
+                    .contentShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
             } else {
                 toastContent
                     .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
@@ -535,6 +537,7 @@ struct ModernFloatingToast: View {
                         RoundedRectangle(cornerRadius: 18, style: .continuous)
                             .stroke(Color.primary.opacity(0.08), lineWidth: 0.75)
                     )
+                    .contentShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
                     .shadow(color: Color.black.opacity(0.14), radius: 14, x: 0, y: 6)
             }
         }
@@ -542,9 +545,10 @@ struct ModernFloatingToast: View {
         .padding(.bottom, 12)
         .offset(y: dragOffset)
         .opacity(max(0.2, 1.0 - Double(max(0, dragOffset)) / 120.0))
-        .gesture(
-            DragGesture(minimumDistance: 8, coordinateSpace: .local)
+        .simultaneousGesture(
+            DragGesture(minimumDistance: 10, coordinateSpace: .local)
                 .onChanged { value in
+                    guard !isDismissing else { return }
                     guard dragOffset != 0 || abs(value.translation.height) >= abs(value.translation.width) * 0.7 else {
                         return
                     }
@@ -555,8 +559,10 @@ struct ModernFloatingToast: View {
                     }
                 }
                 .onEnded { value in
+                    guard !isDismissing else { return }
                     if (value.translation.height > 28 || value.predictedEndTranslation.height > 65),
                        let onDismiss {
+                        isDismissing = true
                         onDismiss()
                     } else {
                         withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {

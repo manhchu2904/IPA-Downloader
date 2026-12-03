@@ -433,6 +433,7 @@ struct PurchasedView: View {
                 }
                 selectedAppIDs.removeAll()
                 isSelectionMode = false
+                service.isBottomSelectionBarVisible = false
                 let accountEmail = activeAccount?.email ?? ""
                 service.showToast(
                     kind: .download(accountEmail: accountEmail),

@@ -45,64 +45,63 @@ struct ContentView: View {
     }
 
     var body: some View {
-        ZStack(alignment: .bottom) {
-            TabView(selection: $selectedTab) {
-                SearchView(
-                    onOpenAccounts: {
-                        withAnimation(.easeInOut(duration: 0.24)) {
-                            selectedTab = .accounts
-                        }
-                    },
-                    onOpenDownloads: {
-                        withAnimation(.easeInOut(duration: 0.24)) {
-                            selectedTab = .downloads
-                        }
+        TabView(selection: $selectedTab) {
+            SearchView(
+                onOpenAccounts: {
+                    withAnimation(.easeInOut(duration: 0.24)) {
+                        selectedTab = .accounts
                     }
-                )
-                .background(TabBarTransitionInstaller())
-                .tabItem {
-                    Label("Tìm kiếm", systemImage: "magnifyingglass")
+                },
+                onOpenDownloads: {
+                    withAnimation(.easeInOut(duration: 0.24)) {
+                        selectedTab = .downloads
+                    }
                 }
-                .tag(AppTab.search)
-
-                PurchasedView(
-                    onOpenAccounts: {
-                        withAnimation(.easeInOut(duration: 0.24)) {
-                            selectedTab = .accounts
-                        }
-                    },
-                    onOpenDownloads: {
-                        withAnimation(.easeInOut(duration: 0.24)) {
-                            selectedTab = .downloads
-                        }
-                    }
-                )
-                .tabItem {
-                    Label("Đã mua", systemImage: "bag.fill")
-                }
-                .tag(AppTab.purchased)
-
-                DownloadsView(
-                    onOpenSearch: {
-                        withAnimation(.easeInOut(duration: 0.24)) {
-                            selectedTab = .search
-                        }
-                    }
-                )
-                .tabItem {
-                    Label("Tải xuống", systemImage: "arrow.down.circle.fill")
-                }
-                .badge(activeDownloadCount)
-                .tag(AppTab.downloads)
-
-                AccountsView()
-                    .tabItem {
-                        Label("Tài khoản", systemImage: "person.crop.circle.fill")
-                    }
-                    .tag(AppTab.accounts)
+            )
+            .background(TabBarTransitionInstaller())
+            .tabItem {
+                Label("Tìm kiếm", systemImage: "magnifyingglass")
             }
-            .animation(.easeInOut(duration: 0.24), value: selectedTab)
+            .tag(AppTab.search)
 
+            PurchasedView(
+                onOpenAccounts: {
+                    withAnimation(.easeInOut(duration: 0.24)) {
+                        selectedTab = .accounts
+                    }
+                },
+                onOpenDownloads: {
+                    withAnimation(.easeInOut(duration: 0.24)) {
+                        selectedTab = .downloads
+                    }
+                }
+            )
+            .tabItem {
+                Label("Đã mua", systemImage: "bag.fill")
+            }
+            .tag(AppTab.purchased)
+
+            DownloadsView(
+                onOpenSearch: {
+                    withAnimation(.easeInOut(duration: 0.24)) {
+                        selectedTab = .search
+                    }
+                }
+            )
+            .tabItem {
+                Label("Tải xuống", systemImage: "arrow.down.circle.fill")
+            }
+            .badge(activeDownloadCount)
+            .tag(AppTab.downloads)
+
+            AccountsView()
+                .tabItem {
+                    Label("Tài khoản", systemImage: "person.crop.circle.fill")
+                }
+                .tag(AppTab.accounts)
+        }
+        .animation(.easeInOut(duration: 0.24), value: selectedTab)
+        .overlay(alignment: .bottom) {
             if let toast = service.activeToast {
                 ModernFloatingToast(
                     icon: toast.icon,
@@ -114,17 +113,15 @@ struct ContentView: View {
                     onDismiss: { service.dismissToast() }
                 )
                 .id(toast.id)
-                .zIndex(10)
                 .padding(.bottom, service.isBottomSelectionBarVisible ? 116 : 54)
                 .transition(
                     .asymmetric(
-                        insertion: .move(edge: .bottom).combined(with: .opacity),
-                        removal: .move(edge: .bottom).combined(with: .opacity)
+                        insertion: .offset(y: 90).combined(with: .opacity),
+                        removal: .offset(y: 110).combined(with: .opacity)
                     )
                 )
             }
         }
-        .animation(.spring(response: 0.34, dampingFraction: 0.84), value: service.activeToast?.id)
         .animation(.spring(response: 0.3, dampingFraction: 0.86), value: service.isBottomSelectionBarVisible)
         .onOpenURL { url in
             if url.pathExtension.lowercased() == "ipadlbackup" {

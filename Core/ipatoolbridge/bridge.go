@@ -3,6 +3,7 @@ package ipatoolbridge
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -12,7 +13,6 @@ import (
 	"strings"
 	"sync"
 
-	cookiejar "github.com/juju/persistent-cookiejar"
 	"github.com/majd/ipatool/v2/pkg/appstore"
 	"github.com/majd/ipatool/v2/pkg/util/operatingsystem"
 )
@@ -22,6 +22,7 @@ import (
 type Client struct {
 	mu              sync.Mutex
 	baseDir         string
+	vaultKey        []byte
 	os              operatingsystem.OperatingSystem
 	machine         *iosMachine
 	stores          map[string]appstore.AppStore
@@ -48,10 +49,19 @@ type LoginResponseDTO struct {
 	Error            string      `json:"error,omitempty"`
 }
 
-// NewClient initializes the bridge using the iOS app's Application Support directory.
+// NewClient initializes the bridge without an application-layer vault key (legacy mode).
 func NewClient(baseDir string) (*Client, error) {
+	return NewClientWithKey(baseDir, "")
+}
+
+// NewClientWithKey initializes the bridge using baseDir and a hex-encoded 32-byte AES-256-GCM vault key.
+func NewClientWithKey(baseDir, masterKeyHex string) (*Client, error) {
 	if baseDir == "" {
 		return nil, errors.New("baseDir is required")
+	}
+	vaultKey, err := parseMasterKeyHex(masterKeyHex)
+	if err != nil {
+		return nil, err
 	}
 	if err := configureSandboxEnvironment(baseDir); err != nil {
 		return nil, err
@@ -59,6 +69,7 @@ func NewClient(baseDir string) (*Client, error) {
 
 	return &Client{
 		baseDir:         baseDir,
+		vaultKey:        vaultKey,
 		os:              operatingsystem.New(),
 		machine:         newIOSMachine(baseDir),
 		stores:          make(map[string]appstore.AppStore),
@@ -156,14 +167,12 @@ func (c *Client) storeForAccount(accountID string) (appstore.AppStore, error) {
 		return nil, fmt.Errorf("create account dir: %w", err)
 	}
 
-	jar, err := cookiejar.New(&cookiejar.Options{
-		Filename: filepath.Join(dir, "cookies.json"),
-	})
+	jar, err := newEncryptedCookieJar(filepath.Join(dir, "cookies.json"), c.vaultKey)
 	if err != nil {
 		return nil, fmt.Errorf("init cookie jar: %w", err)
 	}
 
-	kc := newFileKeychain(filepath.Join(dir, "keychain.json"))
+	kc := newFileKeychain(filepath.Join(dir, "keychain.json"), c.vaultKey)
 	st := appstore.NewAppStore(appstore.Args{
 		CookieJar:       jar,
 		Keychain:        kc,
@@ -363,4 +372,119 @@ func (c *Client) RemoveAccount(accountID string) error {
 	c.mu.Unlock()
 
 	return os.RemoveAll(c.accountDir(accountID))
+}
+
+// ListCorruptedAccounts returns a JSON array of account folder IDs whose stored credentials
+// or cookies failed AES-256-GCM decryption (e.g., after re-signing with a different certificate).
+func (c *Client) ListCorruptedAccounts() (string, error) {
+	entries, err := os.ReadDir(filepath.Join(c.baseDir, "accounts"))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return "[]", nil
+		}
+		return "", err
+	}
+
+	corrupted := make([]string, 0)
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		id := entry.Name()
+		dir := c.accountDir(id)
+		kcPath := filepath.Join(dir, "keychain.json")
+		ckPath := filepath.Join(dir, "cookies.json")
+
+		if _, _, kErr := loadEncryptedOrPlainFile(kcPath, c.vaultKey); errors.Is(kErr, errVaultDecryptFailed) {
+			corrupted = append(corrupted, id)
+			continue
+		}
+		if _, _, cErr := loadEncryptedOrPlainFile(ckPath, c.vaultKey); errors.Is(cErr, errVaultDecryptFailed) {
+			corrupted = append(corrupted, id)
+		}
+	}
+
+	b, err := json.Marshal(corrupted)
+	return string(b), err
+}
+
+// AccountRawFilesDTO contains base64-encoded plaintext keychain and cookies JSON for backup export.
+type AccountRawFilesDTO struct {
+	KeychainB64 string `json:"keychainB64"`
+	CookiesB64  string `json:"cookiesB64,omitempty"`
+}
+
+// ExportAccountRawFiles decrypts and returns base64-encoded plaintext account files for backup packaging.
+func (c *Client) ExportAccountRawFiles(accountID string) (string, error) {
+	cleanID := filepath.Base(strings.TrimSpace(accountID))
+	if cleanID == "" || cleanID == "." || cleanID == ".." || cleanID != accountID {
+		return "", errors.New("invalid account id")
+	}
+	dir := c.accountDir(cleanID)
+	kcPlain, _, err := loadEncryptedOrPlainFile(filepath.Join(dir, "keychain.json"), c.vaultKey)
+	if err != nil {
+		return "", fmt.Errorf("read account keychain: %w", err)
+	}
+	dto := AccountRawFilesDTO{
+		KeychainB64: base64.StdEncoding.EncodeToString(kcPlain),
+	}
+	if ckPlain, _, ckErr := loadEncryptedOrPlainFile(filepath.Join(dir, "cookies.json"), c.vaultKey); ckErr == nil && len(ckPlain) > 0 {
+		dto.CookiesB64 = base64.StdEncoding.EncodeToString(ckPlain)
+	} else if ckErr != nil && !errors.Is(ckErr, os.ErrNotExist) {
+		return "", fmt.Errorf("read account cookies: %w", ckErr)
+	}
+	b, err := json.Marshal(dto)
+	return string(b), err
+}
+
+// ImportAccountRawFiles encrypts plaintext base64 keychain and cookies JSON using the active vault key and stores them on disk.
+func (c *Client) ImportAccountRawFiles(accountID, keychainB64, cookiesB64 string) error {
+	cleanID := filepath.Base(strings.TrimSpace(accountID))
+	if cleanID == "" || cleanID == "." || cleanID == ".." || cleanID != accountID {
+		return errors.New("invalid account id")
+	}
+	kcPlain, err := base64.StdEncoding.DecodeString(keychainB64)
+	if err != nil || len(kcPlain) == 0 {
+		return errors.New("invalid keychain backup data")
+	}
+
+	dir := c.accountDir(cleanID)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+
+	kcPayload := kcPlain
+	if len(c.vaultKey) == vaultMasterKeyLen {
+		kcPayload, err = encryptVaultBytes(c.vaultKey, kcPlain)
+		if err != nil {
+			return err
+		}
+	}
+	if err := atomicWritePrivateFile(filepath.Join(dir, "keychain.json"), kcPayload); err != nil {
+		return err
+	}
+
+	if strings.TrimSpace(cookiesB64) != "" {
+		ckPlain, decErr := base64.StdEncoding.DecodeString(cookiesB64)
+		if decErr != nil {
+			return fmt.Errorf("decode cookies backup data: %w", decErr)
+		}
+		if len(ckPlain) > 0 {
+			ckPayload := ckPlain
+			if len(c.vaultKey) == vaultMasterKeyLen {
+				ckPayload, err = encryptVaultBytes(c.vaultKey, ckPlain)
+				if err != nil {
+					return err
+				}
+			}
+			if err := atomicWritePrivateFile(filepath.Join(dir, "cookies.json"), ckPayload); err != nil {
+				return err
+			}
+		}
+	}
+
+	c.mu.Lock()
+	delete(c.stores, cleanID)
+	c.mu.Unlock()
+	return nil
 }

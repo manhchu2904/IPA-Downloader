@@ -4,31 +4,37 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
-	"path/filepath"
 	"sync"
 
 	"github.com/majd/ipatool/v2/pkg/keychain"
 )
 
 // fileKeychain is a sandbox-safe, per-account keychain implementation backed
-// by a JSON file inside the iOS app's Application Support directory.
+// by an AES-256-GCM encrypted JSON file inside the iOS app's Application Support directory.
 // It implements github.com/majd/ipatool/v2/pkg/keychain.Keychain.
 type fileKeychain struct {
-	mu   sync.RWMutex
+	mu   sync.Mutex
 	path string
+	key  []byte
 }
 
-func newFileKeychain(path string) keychain.Keychain {
-	return &fileKeychain{path: path}
+func newFileKeychain(path string, key []byte) keychain.Keychain {
+	return &fileKeychain{
+		path: path,
+		key:  key,
+	}
 }
 
 func (k *fileKeychain) load() (map[string][]byte, error) {
-	data, err := os.ReadFile(k.path)
+	data, wasPlaintext, err := loadEncryptedOrPlainFile(k.path, k.key)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return map[string][]byte{}, nil
 		}
 		return nil, err
+	}
+	if len(data) == 0 {
+		return map[string][]byte{}, nil
 	}
 	var store map[string][]byte
 	if err := json.Unmarshal(data, &store); err != nil {
@@ -37,27 +43,30 @@ func (k *fileKeychain) load() (map[string][]byte, error) {
 	if store == nil {
 		store = map[string][]byte{}
 	}
+	if wasPlaintext && len(k.key) == vaultMasterKeyLen && len(store) > 0 {
+		_ = k.save(store)
+	}
 	return store, nil
 }
 
 func (k *fileKeychain) save(store map[string][]byte) error {
-	if err := os.MkdirAll(filepath.Dir(k.path), 0o700); err != nil {
-		return err
-	}
 	data, err := json.MarshalIndent(store, "", "  ")
 	if err != nil {
 		return err
 	}
-	tmpPath := k.path + ".tmp"
-	if err := os.WriteFile(tmpPath, data, 0o600); err != nil {
-		return err
+	payload := data
+	if len(k.key) == vaultMasterKeyLen {
+		payload, err = encryptVaultBytes(k.key, data)
+		if err != nil {
+			return err
+		}
 	}
-	return os.Rename(tmpPath, k.path)
+	return atomicWritePrivateFile(k.path, payload)
 }
 
 func (k *fileKeychain) Get(key string) ([]byte, error) {
-	k.mu.RLock()
-	defer k.mu.RUnlock()
+	k.mu.Lock()
+	defer k.mu.Unlock()
 
 	store, err := k.load()
 	if err != nil {

@@ -316,9 +316,10 @@ struct DownloadsView: View {
             .alert("Xóa \(selectedFiles.count) file đã chọn?", isPresented: $confirmDeleteSelected) {
                 Button("Xóa", role: .destructive) {
                     let targets = selectedFiles
-                    service.deleteDownloadedFilesWithUndo(targets)
                     selectedFileIDs.removeAll()
                     isSelectionMode = false
+                    service.isBottomSelectionBarVisible = false
+                    service.deleteDownloadedFilesWithUndo(targets)
                 }
                 Button("Hủy", role: .cancel) {}
             } message: {
