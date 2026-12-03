@@ -16,6 +16,9 @@ struct DownloadsView: View {
     @State private var renameError: String?
     @State private var confirmDeleteAccount: String?
     @State private var fileToInstall: DownloadedIPA?
+    @State private var fileToInspect: DownloadedIPA?
+    @State private var pendingInstallAfterInspect: DownloadedIPA?
+    @State private var pendingShareAfterInspect: [URL]?
     @State private var isSelectionMode: Bool = false
     @State private var selectedFileIDs: Set<URL> = []
     @State private var confirmDeleteSelected: Bool = false
@@ -247,6 +250,28 @@ struct DownloadsView: View {
             .sheet(item: $fileToInstall) { file in
                 IPAInstallerSheet(file: file)
                     .environmentObject(service)
+            }
+            .sheet(item: $fileToInspect, onDismiss: {
+                if let installTarget = pendingInstallAfterInspect {
+                    pendingInstallAfterInspect = nil
+                    fileToInstall = installTarget
+                } else if let shareURLs = pendingShareAfterInspect {
+                    pendingShareAfterInspect = nil
+                    shareItems = IdentifiableShareItems(urls: shareURLs)
+                }
+            }) { file in
+                IPADetailInfoSheet(
+                    file: file,
+                    onInstall: {
+                        pendingInstallAfterInspect = file
+                        fileToInspect = nil
+                    },
+                    onShare: {
+                        pendingShareAfterInspect = [file.url]
+                        fileToInspect = nil
+                    }
+                )
+                .environmentObject(service)
             }
             .alert("Đổi tên file .ipa", isPresented: Binding(
                 get: { fileToRename != nil },
@@ -754,6 +779,12 @@ struct DownloadsView: View {
                         }
 
                         Button {
+                            fileToInspect = file
+                        } label: {
+                            Label("Xem thông tin chi tiết", systemImage: "info.circle")
+                        }
+
+                        Button {
                             shareItems = IdentifiableShareItems(urls: [file.url])
                         } label: {
                             Label("Chia sẻ / Mở qua ESign, TrollStore...", systemImage: "square.and.arrow.up")
@@ -815,6 +846,11 @@ struct DownloadsView: View {
                 fileToInstall = file
             } label: {
                 Label("Cài đặt trực tiếp vào máy (OTA)", systemImage: "arrow.down.app.fill")
+            }
+            Button {
+                fileToInspect = file
+            } label: {
+                Label("Xem thông tin chi tiết", systemImage: "info.circle")
             }
             Button {
                 shareItems = IdentifiableShareItems(urls: [file.url])
@@ -1313,6 +1349,440 @@ private struct IPADocumentPicker: UIViewControllerRepresentable {
 
         func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
             onPick(urls)
+        }
+    }
+}
+
+private struct IPADetailInfoSheet: View {
+    @EnvironmentObject private var service: IPAToolService
+    @Environment(\.dismiss) private var dismiss
+
+    let file: DownloadedIPA
+    let onInstall: () -> Void
+    let onShare: () -> Void
+
+    @State private var detail: IPADetailInfo?
+    @State private var isLoading = true
+    @State private var errorMessage: String?
+    @State private var copiedLabel: String?
+    @State private var copiedAll = false
+
+    private var resolvedAppleID: String {
+        if let metaAppleID = detail?.appleId?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !metaAppleID.isEmpty {
+            return metaAppleID
+        }
+        return file.accountEmail
+    }
+
+    var body: some View {
+        NavigationView {
+            ZStack(alignment: .bottom) {
+                AppTheme.groupedBackground
+                    .ignoresSafeArea()
+
+                ScrollView {
+                    VStack(spacing: 16) {
+                        headerCard
+
+                        if isLoading {
+                            ModernCard(padding: 18, cornerRadius: 16) {
+                                HStack(spacing: 12) {
+                                    ProgressView()
+                                    Text("Đang đọc thông tin chi tiết từ gói .ipa...")
+                                        .font(.subheadline)
+                                        .foregroundColor(.secondary)
+                                    Spacer()
+                                }
+                            }
+                        } else if let errorMessage {
+                            ModernCard(padding: 14, cornerRadius: 16) {
+                                HStack(spacing: 10) {
+                                    Image(systemName: "exclamationmark.triangle.fill")
+                                        .foregroundColor(.orange)
+                                    Text("Không thể đọc đầy đủ metadata trong gói .ipa: \(errorMessage)")
+                                        .font(.caption)
+                                        .foregroundColor(.secondary)
+                                    Spacer()
+                                    Button("Thử lại") {
+                                        Task { await loadDetail() }
+                                    }
+                                    .font(.caption.weight(.semibold))
+                                }
+                            }
+                        }
+
+                        if let detail {
+                            appInfoSection(detail)
+                            licenseSection(detail)
+                        }
+
+                        localFileSection
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.top, 12)
+                    .padding(.bottom, copiedLabel != nil ? 76 : 28)
+                }
+
+                if let copiedLabel {
+                    HStack(spacing: 8) {
+                        Image(systemName: "checkmark.circle.fill")
+                            .foregroundColor(.green)
+                        Text("Đã sao chép \(copiedLabel)")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 9)
+                    .liquidGlassCapsule(interactive: false)
+                    .shadow(color: Color.black.opacity(0.14), radius: 10, x: 0, y: 4)
+                    .padding(.bottom, 16)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+            }
+            .animation(.spring(response: 0.28, dampingFraction: 0.85), value: copiedLabel)
+            .navigationTitle("Thông tin gói .ipa")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Đóng") { dismiss() }
+                }
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button {
+                        copyValue(summaryText(), label: "toàn bộ thông tin")
+                        copiedAll = true
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                            copiedAll = false
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: copiedAll ? "checkmark" : "doc.on.doc")
+                            Text(copiedAll ? "Đã copy" : "Copy hết")
+                        }
+                        .font(.caption.weight(.semibold))
+                    }
+                }
+            }
+            .task(id: file.url.path) {
+                await loadDetail()
+            }
+        }
+    }
+
+    private var headerCard: some View {
+        ModernCard(padding: 18, cornerRadius: 20) {
+            VStack(spacing: 14) {
+                HStack(alignment: .top, spacing: 14) {
+                    ModernIconBadge(
+                        systemName: "shippingbox.fill",
+                        gradient: AppTheme.purpleGradient,
+                        size: 56,
+                        cornerRadius: 15
+                    )
+
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text(detail?.appName ?? file.name)
+                            .font(.headline)
+                            .fixedSize(horizontal: false, vertical: true)
+
+                        if let artist = detail?.artistName, !artist.isEmpty {
+                            Text(artist)
+                                .font(.subheadline)
+                                .foregroundColor(.secondary)
+                                .lineLimit(2)
+                        } else {
+                            Text(detail?.bundleId ?? file.accountEmail)
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                                .lineLimit(1)
+                        }
+
+                        if let detail {
+                            VStack(alignment: .leading, spacing: 6) {
+                                HStack(spacing: 6) {
+                                    ModernStatusPill(text: "v\(detail.version)", color: .accentColor, icon: "tag.fill")
+                                    if let minOS = detail.minimumOSLabel {
+                                        ModernStatusPill(text: minOS, color: .secondary, icon: "iphone")
+                                    }
+                                    ModernStatusPill(
+                                        text: detail.hasSinf ? "Có SINF" : "Chưa có SINF",
+                                        color: detail.hasSinf ? .green : .orange,
+                                        icon: detail.hasSinf ? "checkmark.seal.fill" : "exclamationmark.triangle.fill"
+                                    )
+                                }
+
+                                if detail.devicesLabel != nil || detail.hasMobileProvision {
+                                    HStack(spacing: 6) {
+                                        if let devices = detail.devicesLabel {
+                                            ModernStatusPill(text: devices, color: .secondary, icon: "ipad.and.iphone")
+                                        }
+                                        if detail.hasMobileProvision {
+                                            ModernStatusPill(text: "Có Profile", color: .purple, icon: "doc.badge.gearshape.fill")
+                                        }
+                                    }
+                                }
+                            }
+                            .padding(.top, 2)
+                        }
+                    }
+
+                    Spacer(minLength: 0)
+                }
+
+                HStack(spacing: 10) {
+                    Button {
+                        onInstall()
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "arrow.down.app.fill")
+                            Text("Cài đặt (OTA)")
+                        }
+                    }
+                    .buttonStyle(ModernPrimaryButtonStyle())
+
+                    Button {
+                        onShare()
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "square.and.arrow.up")
+                            Text("Chia sẻ")
+                        }
+                    }
+                    .buttonStyle(ModernSecondaryButtonStyle())
+                }
+            }
+        }
+    }
+
+    private func appInfoSection(_ detail: IPADetailInfo) -> some View {
+        let versionDisplay: String = {
+            if let build = detail.buildVersion, !build.isEmpty, build != detail.version {
+                return "v\(detail.version) (Build \(build))"
+            }
+            return "v\(detail.version)"
+        }()
+
+        return VStack(alignment: .leading, spacing: 8) {
+            ModernSectionHeader(title: "Thông tin ứng dụng")
+
+            ModernCard(padding: 0, cornerRadius: 16) {
+                VStack(spacing: 0) {
+                    copyRow(icon: "app.badge.fill", gradient: AppTheme.primaryGradient, title: "Tên ứng dụng", value: detail.appName)
+                    Divider().padding(.leading, 54)
+                    copyRow(icon: "shippingbox.fill", gradient: AppTheme.purpleGradient, title: "Bundle ID", value: detail.bundleId)
+                    Divider().padding(.leading, 54)
+                    staticRow(icon: "tag.fill", gradient: AppTheme.emeraldGradient, title: "Phiên bản", value: versionDisplay)
+
+                    if let minOS = detail.minimumOsVersion, !minOS.isEmpty {
+                        Divider().padding(.leading, 54)
+                        staticRow(icon: "iphone", gradient: AppTheme.amberGradient, title: "Yêu cầu iOS", value: "iOS \(minOS) trở lên")
+                    }
+                    if let devices = detail.devicesLabel {
+                        Divider().padding(.leading, 54)
+                        staticRow(icon: "ipad.and.iphone", gradient: AppTheme.slateGradient, title: "Thiết bị hỗ trợ", value: devices)
+                    }
+                    if let execName = detail.executableName, !execName.isEmpty {
+                        Divider().padding(.leading, 54)
+                        staticRow(icon: "terminal.fill", gradient: AppTheme.slateGradient, title: "Tệp thực thi", value: execName)
+                    }
+                    if detail.frameworkCount > 0 || detail.extensionCount > 0 {
+                        Divider().padding(.leading, 54)
+                        staticRow(
+                            icon: "puzzlepiece.extension.fill",
+                            gradient: AppTheme.purpleGradient,
+                            title: "Thành phần nhúng",
+                            value: "\(detail.frameworkCount) Frameworks • \(detail.extensionCount) Extensions"
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    private func licenseSection(_ detail: IPADetailInfo) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            ModernSectionHeader(title: "Bản quyền & App Store")
+
+            ModernCard(padding: 0, cornerRadius: 16) {
+                VStack(spacing: 0) {
+                    copyRow(icon: "person.crop.circle.fill", gradient: AppTheme.emeraldGradient, title: "Apple ID", value: resolvedAppleID)
+
+                    if let itemId = detail.itemId, itemId > 0 {
+                        Divider().padding(.leading, 54)
+                        copyRow(icon: "number", gradient: AppTheme.primaryGradient, title: "App ID", value: String(itemId))
+                    }
+                    if let extVid = detail.externalVersionId, extVid > 0 {
+                        Divider().padding(.leading, 54)
+                        copyRow(icon: "number.square.fill", gradient: AppTheme.purpleGradient, title: "Version ID", value: String(extVid))
+                    }
+                    if let artist = detail.artistName, !artist.isEmpty {
+                        Divider().padding(.leading, 54)
+                        staticRow(icon: "building.2.fill", gradient: AppTheme.slateGradient, title: "Nhà phát triển", value: artist)
+                    }
+                    if let releaseDate = detail.formattedReleaseDate {
+                        Divider().padding(.leading, 54)
+                        staticRow(icon: "calendar", gradient: AppTheme.amberGradient, title: "Ngày phát hành", value: releaseDate)
+                    }
+                    if let purchaseDate = detail.formattedPurchaseDate {
+                        Divider().padding(.leading, 54)
+                        staticRow(icon: "bag.fill", gradient: AppTheme.primaryGradient, title: "Ngày mua", value: purchaseDate)
+                    }
+
+                    Divider().padding(.leading, 54)
+                    staticRow(
+                        icon: detail.hasSinf ? "checkmark.seal.fill" : "exclamationmark.triangle.fill",
+                        gradient: detail.hasSinf ? AppTheme.emeraldGradient : AppTheme.amberGradient,
+                        title: "Chữ ký FairPlay",
+                        value: detail.hasSinf ? "Đã nhúng (.sinf)" : "Không có tệp .sinf"
+                    )
+                    Divider().padding(.leading, 54)
+                    staticRow(
+                        icon: "doc.badge.gearshape.fill",
+                        gradient: AppTheme.slateGradient,
+                        title: "Provisioning",
+                        value: detail.hasMobileProvision ? "Có embedded.mobileprovision" : "Không có (App Store gốc)"
+                    )
+                }
+            }
+        }
+    }
+
+    private var localFileSection: some View {
+        let byteFormatter = NumberFormatter()
+        byteFormatter.numberStyle = .decimal
+        let exactBytes = byteFormatter.string(from: NSNumber(value: file.size)) ?? String(file.size)
+        let relativePath = "IPAs/\(file.accountEmail)/\(file.name)"
+
+        return VStack(alignment: .leading, spacing: 8) {
+            ModernSectionHeader(title: "Tệp tin cục bộ")
+
+            ModernCard(padding: 0, cornerRadius: 16) {
+                VStack(spacing: 0) {
+                    copyRow(icon: "doc.fill", gradient: AppTheme.primaryGradient, title: "Tên file", value: file.name)
+                    Divider().padding(.leading, 54)
+                    staticRow(icon: "internaldrive.fill", gradient: AppTheme.purpleGradient, title: "Dung lượng .ipa", value: "\(file.formattedSize) (\(exactBytes) B)")
+
+                    if let detail, detail.uncompressedSize > 0 {
+                        Divider().padding(.leading, 54)
+                        staticRow(icon: "arrow.up.left.and.arrow.down.right", gradient: AppTheme.amberGradient, title: "Sau giải nén", value: detail.formattedUncompressedSize)
+                    }
+                    if let detail, detail.entryCount > 0 {
+                        Divider().padding(.leading, 54)
+                        staticRow(icon: "folder.fill", gradient: AppTheme.slateGradient, title: "Số mục bên trong", value: "\(detail.entryCount) tệp / thư mục")
+                    }
+
+                    Divider().padding(.leading, 54)
+                    staticRow(icon: "clock.fill", gradient: AppTheme.emeraldGradient, title: "Ngày lưu trên máy", value: file.createdAt.formatted(date: .abbreviated, time: .shortened))
+                    Divider().padding(.leading, 54)
+                    copyRow(icon: "folder.badge.person.crop", gradient: AppTheme.slateGradient, title: "Vị trí lưu", value: relativePath)
+                }
+            }
+        }
+    }
+
+    private func staticRow(icon: String, gradient: LinearGradient, title: String, value: String) -> some View {
+        HStack(spacing: 12) {
+            ModernIconBadge(systemName: icon, gradient: gradient, size: 30, cornerRadius: 8)
+            Text(title)
+                .font(.subheadline)
+                .foregroundColor(.secondary)
+            Spacer(minLength: 10)
+            Text(value)
+                .font(.subheadline)
+                .foregroundColor(.primary)
+                .multilineTextAlignment(.trailing)
+                .lineLimit(2)
+                .minimumScaleFactor(0.8)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 11)
+    }
+
+    private func copyRow(icon: String, gradient: LinearGradient, title: String, value: String) -> some View {
+        Button {
+            copyValue(value, label: title)
+        } label: {
+            HStack(spacing: 12) {
+                ModernIconBadge(systemName: icon, gradient: gradient, size: 30, cornerRadius: 8)
+                Text(title)
+                    .font(.subheadline)
+                    .foregroundColor(.secondary)
+                Spacer(minLength: 10)
+                Text(value)
+                    .font(.subheadline)
+                    .foregroundColor(.primary)
+                    .multilineTextAlignment(.trailing)
+                    .lineLimit(2)
+                    .minimumScaleFactor(0.8)
+                Image(systemName: "doc.on.doc")
+                    .font(.caption)
+                    .foregroundColor(.secondary.opacity(0.7))
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 11)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func copyValue(_ value: String, label: String) {
+        UIPasteboard.general.string = value
+        withAnimation {
+            copiedLabel = label
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) {
+            if copiedLabel == label {
+                withAnimation {
+                    copiedLabel = nil
+                }
+            }
+        }
+    }
+
+    private func summaryText() -> String {
+        var lines: [String] = []
+        if let detail {
+            lines.append("Tên ứng dụng: \(detail.appName)")
+            lines.append("Bundle ID: \(detail.bundleId)")
+            if let build = detail.buildVersion, !build.isEmpty, build != detail.version {
+                lines.append("Phiên bản: v\(detail.version) (Build \(build))")
+            } else {
+                lines.append("Phiên bản: v\(detail.version)")
+            }
+            if let minOS = detail.minimumOSLabel {
+                lines.append("Yêu cầu iOS: \(minOS)")
+            }
+            if let devices = detail.devicesLabel {
+                lines.append("Thiết bị hỗ trợ: \(devices)")
+            }
+            if let itemId = detail.itemId, itemId > 0 {
+                lines.append("App ID: \(itemId)")
+            }
+            if let extVid = detail.externalVersionId, extVid > 0 {
+                lines.append("Version ID: \(extVid)")
+            }
+            if let artist = detail.artistName, !artist.isEmpty {
+                lines.append("Nhà phát triển: \(artist)")
+            }
+            lines.append("FairPlay SINF: \(detail.hasSinf ? "Có" : "Không")")
+            if detail.uncompressedSize > 0 {
+                lines.append("Dung lượng sau giải nén: \(detail.formattedUncompressedSize)")
+            }
+        }
+        lines.append("Apple ID: \(resolvedAppleID)")
+        lines.append("Tên file: \(file.name)")
+        lines.append("Dung lượng .ipa: \(file.formattedSize) (\(file.size) B)")
+        lines.append("Ngày lưu: \(file.createdAt.formatted(date: .abbreviated, time: .shortened))")
+        return lines.joined(separator: "\n")
+    }
+
+    private func loadDetail() async {
+        isLoading = true
+        errorMessage = nil
+        defer { isLoading = false }
+        do {
+            detail = try await service.inspectIPADetail(for: file)
+        } catch {
+            errorMessage = error.localizedDescription
         }
     }
 }

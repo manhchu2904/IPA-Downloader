@@ -287,3 +287,73 @@ struct AccountBackupPayload: Codable {
     let deviceMac: String?
     let accounts: [AccountBackupEntry]
 }
+
+struct IPADetailInfo: Codable, Hashable {
+    let appName: String
+    let bundleId: String
+    let version: String
+    let buildVersion: String?
+    let minimumOsVersion: String?
+    let executableName: String?
+    let supportedDevices: [String]
+    let fileSize: Int64
+    let uncompressedSize: Int64
+    let entryCount: Int
+    let frameworkCount: Int
+    let extensionCount: Int
+    let hasSinf: Bool
+    let hasMobileProvision: Bool
+    let appleId: String?
+    let itemId: Int64?
+    let externalVersionId: Int64?
+    let artistName: String?
+    let purchaseDate: String?
+    let releaseDate: String?
+
+    private static let isoFormatter: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return f
+    }()
+
+    private static let isoFallbackFormatter = ISO8601DateFormatter()
+
+    var formattedFileSize: String {
+        ByteCountFormatter.string(fromByteCount: fileSize, countStyle: .file)
+    }
+
+    var formattedUncompressedSize: String {
+        ByteCountFormatter.string(fromByteCount: uncompressedSize, countStyle: .file)
+    }
+
+    var minimumOSLabel: String? {
+        guard let minOS = minimumOsVersion?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !minOS.isEmpty else {
+            return nil
+        }
+        return "iOS \(minOS)+"
+    }
+
+    var devicesLabel: String? {
+        guard !supportedDevices.isEmpty else { return nil }
+        return supportedDevices.joined(separator: " • ")
+    }
+
+    var formattedPurchaseDate: String? {
+        Self.formatISODate(purchaseDate)
+    }
+
+    var formattedReleaseDate: String? {
+        Self.formatISODate(releaseDate)
+    }
+
+    private static func formatISODate(_ raw: String?) -> String? {
+        guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return nil
+        }
+        if let date = Self.isoFormatter.date(from: raw) ?? Self.isoFallbackFormatter.date(from: raw) {
+            return date.formatted(date: .abbreviated, time: .shortened)
+        }
+        return raw
+    }
+}

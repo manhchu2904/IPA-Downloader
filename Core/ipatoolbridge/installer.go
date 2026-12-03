@@ -158,6 +158,272 @@ func (c *Client) InspectIPA(ipaPath string) (string, error) {
 	return string(b), err
 }
 
+// IPADetailDTO contains full package and Store metadata extracted from an .ipa archive.
+type IPADetailDTO struct {
+	AppName            string   `json:"appName"`
+	BundleID           string   `json:"bundleId"`
+	Version            string   `json:"version"`
+	BuildVersion       string   `json:"buildVersion,omitempty"`
+	MinimumOSVersion   string   `json:"minimumOsVersion,omitempty"`
+	ExecutableName     string   `json:"executableName,omitempty"`
+	SupportedDevices   []string `json:"supportedDevices"`
+	FileSize           int64    `json:"fileSize"`
+	UncompressedSize   int64    `json:"uncompressedSize"`
+	EntryCount         int      `json:"entryCount"`
+	FrameworkCount     int      `json:"frameworkCount"`
+	ExtensionCount     int      `json:"extensionCount"`
+	HasSinf            bool     `json:"hasSinf"`
+	HasMobileProvision bool     `json:"hasMobileProvision"`
+	AppleID            string   `json:"appleId,omitempty"`
+	ItemID             int64    `json:"itemId,omitempty"`
+	ExternalVersionID  int64    `json:"externalVersionId,omitempty"`
+	ArtistName         string   `json:"artistName,omitempty"`
+	PurchaseDate       string   `json:"purchaseDate,omitempty"`
+	ReleaseDate        string   `json:"releaseDate,omitempty"`
+}
+
+// InspectIPADetail reads Info.plist, iTunesMetadata.plist, and archive layout from an .ipa without extracting it.
+func (c *Client) InspectIPADetail(ipaPath string) (string, error) {
+	detail, err := inspectIPADetailFile(ipaPath)
+	if err != nil {
+		return "", err
+	}
+	b, err := json.Marshal(detail)
+	return string(b), err
+}
+
+func readZipPlistDict(f *zip.File, maxBytes int64) (map[string]any, error) {
+	rc, err := f.Open()
+	if err != nil {
+		return nil, err
+	}
+	defer rc.Close()
+
+	raw, err := io.ReadAll(io.LimitReader(rc, maxBytes))
+	if err != nil {
+		return nil, err
+	}
+
+	var dict map[string]any
+	if _, err := plist.Unmarshal(raw, &dict); err != nil {
+		return nil, err
+	}
+	return dict, nil
+}
+
+func plistString(v any) string {
+	switch val := v.(type) {
+	case string:
+		return strings.TrimSpace(val)
+	default:
+		return ""
+	}
+}
+
+func plistInt64(v any) int64 {
+	switch val := v.(type) {
+	case int:
+		return int64(val)
+	case int64:
+		return val
+	case uint64:
+		return int64(val)
+	case float64:
+		return int64(val)
+	case string:
+		var parsed int64
+		if _, err := fmt.Sscanf(strings.TrimSpace(val), "%d", &parsed); err == nil {
+			return parsed
+		}
+		return 0
+	default:
+		return 0
+	}
+}
+
+func plistTimeString(v any) string {
+	switch val := v.(type) {
+	case time.Time:
+		if val.IsZero() {
+			return ""
+		}
+		return val.UTC().Format(time.RFC3339)
+	case string:
+		return strings.TrimSpace(val)
+	default:
+		return ""
+	}
+}
+
+func plistDeviceFamilies(v any) []string {
+	arr, ok := v.([]any)
+	if !ok {
+		return []string{}
+	}
+	seen := make(map[string]struct{})
+	out := make([]string, 0, len(arr))
+	for _, elem := range arr {
+		var label string
+		switch plistInt64(elem) {
+		case 1:
+			label = "iPhone"
+		case 2:
+			label = "iPad"
+		case 3:
+			label = "Apple TV"
+		case 6:
+			label = "Apple Watch"
+		case 7:
+			label = "Apple Vision"
+		}
+		if label != "" {
+			if _, exists := seen[label]; !exists {
+				seen[label] = struct{}{}
+				out = append(out, label)
+			}
+		}
+	}
+	return out
+}
+
+func inspectIPADetailFile(ipaPath string) (IPADetailDTO, error) {
+	fi, err := os.Stat(ipaPath)
+	if err != nil {
+		return IPADetailDTO{}, fmt.Errorf("stat ipa: %w", err)
+	}
+
+	zr, err := zip.OpenReader(ipaPath)
+	if err != nil {
+		return IPADetailDTO{}, fmt.Errorf("open ipa zip: %w", err)
+	}
+	defer zr.Close()
+
+	var (
+		infoFile           *zip.File
+		itunesMetaFile     *zip.File
+		fallbackAppName    string
+		uncompressedTotal  uint64
+		hasSinf            bool
+		hasMobileProvision bool
+	)
+	frameworks := make(map[string]struct{})
+	extensions := make(map[string]struct{})
+
+	for _, f := range zr.File {
+		uncompressedTotal += f.UncompressedSize64
+		name := filepath.ToSlash(f.Name)
+		lower := strings.ToLower(name)
+
+		if strings.HasPrefix(lower, "payload/") {
+			parts := strings.Split(name, "/")
+			if len(parts) >= 2 && strings.HasSuffix(strings.ToLower(parts[1]), ".app") {
+				if len(parts) == 3 && parts[2] == "Info.plist" && infoFile == nil {
+					infoFile = f
+					fallbackAppName = strings.TrimSuffix(parts[1], filepath.Ext(parts[1]))
+				}
+				if len(parts) == 3 && strings.EqualFold(parts[2], "embedded.mobileprovision") {
+					hasMobileProvision = true
+				}
+				if len(parts) >= 4 && strings.EqualFold(parts[2], "Frameworks") && strings.HasSuffix(strings.ToLower(parts[3]), ".framework") {
+					frameworks[parts[3]] = struct{}{}
+				}
+				if len(parts) >= 4 && strings.EqualFold(parts[2], "PlugIns") && strings.HasSuffix(strings.ToLower(parts[3]), ".appex") {
+					extensions[parts[3]] = struct{}{}
+				}
+				if len(parts) >= 4 && strings.EqualFold(parts[2], "SC_Info") && strings.HasSuffix(lower, ".sinf") {
+					hasSinf = true
+				}
+			}
+		}
+
+		if lower == "itunesmetadata.plist" || lower == "payload/itunesmetadata.plist" {
+			if itunesMetaFile == nil {
+				itunesMetaFile = f
+			}
+		}
+	}
+
+	baseName := strings.TrimSuffix(filepath.Base(ipaPath), filepath.Ext(ipaPath))
+	if fallbackAppName == "" {
+		fallbackAppName = baseName
+	}
+
+	detail := IPADetailDTO{
+		AppName:            fallbackAppName,
+		BundleID:           "com.unknown.app",
+		Version:            "1.0",
+		SupportedDevices:   []string{},
+		FileSize:           fi.Size(),
+		UncompressedSize:   int64(uncompressedTotal),
+		EntryCount:         len(zr.File),
+		FrameworkCount:     len(frameworks),
+		ExtensionCount:     len(extensions),
+		HasSinf:            hasSinf,
+		HasMobileProvision: hasMobileProvision,
+	}
+
+	if infoFile != nil {
+		dict, err := readZipPlistDict(infoFile, 4<<20)
+		if err != nil {
+			return IPADetailDTO{}, fmt.Errorf("parse Info.plist: %w", err)
+		}
+		if bid := plistString(dict["CFBundleIdentifier"]); bid != "" {
+			detail.BundleID = bid
+		}
+		ver := plistString(dict["CFBundleShortVersionString"])
+		build := plistString(dict["CFBundleVersion"])
+		detail.BuildVersion = build
+		if ver == "" {
+			ver = build
+		}
+		if ver != "" {
+			detail.Version = ver
+		}
+		name := plistString(dict["CFBundleDisplayName"])
+		if name == "" {
+			name = plistString(dict["CFBundleName"])
+		}
+		if name != "" {
+			detail.AppName = name
+		}
+		detail.MinimumOSVersion = plistString(dict["MinimumOSVersion"])
+		detail.ExecutableName = plistString(dict["CFBundleExecutable"])
+		detail.SupportedDevices = plistDeviceFamilies(dict["UIDeviceFamily"])
+	}
+
+	if itunesMetaFile != nil {
+		if meta, err := readZipPlistDict(itunesMetaFile, 4<<20); err == nil {
+			appleID := plistString(meta["appleId"])
+			if appleID == "" {
+				appleID = plistString(meta["apple-id"])
+			}
+			if appleID == "" {
+				if dlInfo, ok := meta["com.apple.iTunesStore.downloadInfo"].(map[string]any); ok {
+					if accInfo, ok := dlInfo["accountInfo"].(map[string]any); ok {
+						appleID = plistString(accInfo["AppleID"])
+					}
+				}
+			}
+			detail.AppleID = appleID
+			detail.ItemID = plistInt64(meta["itemId"])
+			detail.ExternalVersionID = plistInt64(meta["softwareVersionExternalIdentifier"])
+			detail.ArtistName = plistString(meta["artistName"])
+			if detail.ArtistName == "" {
+				detail.ArtistName = plistString(meta["playlistArtistName"])
+			}
+			detail.PurchaseDate = plistTimeString(meta["purchaseDate"])
+			if detail.PurchaseDate == "" {
+				if dlInfo, ok := meta["com.apple.iTunesStore.downloadInfo"].(map[string]any); ok {
+					detail.PurchaseDate = plistTimeString(dlInfo["purchaseDate"])
+				}
+			}
+			detail.ReleaseDate = plistTimeString(meta["releaseDate"])
+		}
+	}
+
+	return detail, nil
+}
+
 func inspectIPAFile(ipaPath string) (ipaMetadata, error) {
 	fi, err := os.Stat(ipaPath)
 	if err != nil {

@@ -273,17 +273,16 @@ struct PurchasedView: View {
 
     private var headerControls: some View {
         VStack(spacing: 10) {
-            LiquidGlassGroup(spacing: 6) {
-                HStack(spacing: 6) {
-                    filterChip(title: "Tất cả (\(allApps.count))", option: .all)
-                    filterChip(title: "iPhone", option: .iphone)
-                    filterChip(title: "iPad", option: .ipad)
-                    if delistedCount > 0 || selectedFilter == .delisted {
-                        filterChip(title: "Đã gỡ (\(delistedCount))", option: .delisted)
-                    }
+            Picker("Phân loại", selection: $selectedFilter) {
+                Text("Tất cả").tag(FilterOption.all)
+                Text("iPhone").tag(FilterOption.iphone)
+                Text("iPad").tag(FilterOption.ipad)
+                if delistedCount > 0 || selectedFilter == .delisted {
+                    Text("Đã gỡ (\(delistedCount))").tag(FilterOption.delisted)
                 }
-                .padding(.vertical, 4)
             }
+            .pickerStyle(.segmented)
+            .animation(.easeInOut(duration: 0.18), value: selectedFilter)
 
             if let account = activeAccount, !allApps.isEmpty {
                 HStack(spacing: 8) {
@@ -336,27 +335,6 @@ struct PurchasedView: View {
             }
         }
         .padding(.horizontal, 16)
-    }
-
-    private func filterChip(title: String, option: FilterOption) -> some View {
-        let isSelected = (selectedFilter == option)
-        return Button {
-            withAnimation(.easeInOut(duration: 0.18)) {
-                selectedFilter = option
-            }
-        } label: {
-            Text(title)
-                .font(.caption)
-                .fontWeight(.semibold)
-                .lineLimit(1)
-                .minimumScaleFactor(0.82)
-                .frame(maxWidth: .infinity)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 8)
-                .foregroundColor(isSelected ? .white : .primary)
-                .liquidGlassCapsule(tint: isSelected ? Color.accentColor.opacity(0.75) : nil, interactive: true)
-        }
-        .buttonStyle(.plain)
     }
 
     private func appsListContent(account: AppleAccount) -> some View {

@@ -1540,6 +1540,16 @@ final class IPAToolService: ObservableObject {
         }
     }
 
+    func inspectIPADetail(for file: DownloadedIPA) async throws -> IPADetailInfo {
+        guard let client else {
+            throw NSError(domain: "IPADownloader", code: -1, userInfo: [NSLocalizedDescriptionKey: "Core not initialized"])
+        }
+        let json = try await runIPAMetaBridge { errPtr in
+            client.inspectIPADetail(file.url.path, error: errPtr)
+        }
+        return try decoder.decode(IPADetailInfo.self, from: Data(json.utf8))
+    }
+
     private func ownedAppsCacheURL(for accountId: String) -> URL? {
         baseDirURL?.appendingPathComponent("owned_apps_\(accountId).json")
     }

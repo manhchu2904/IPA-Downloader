@@ -110,7 +110,8 @@ struct ContentView: View {
                     subtitle: toast.subtitle,
                     iconGradient: toastGradient(for: toast.kind),
                     actionTitle: toast.actionTitle,
-                    action: toastAction(for: toast)
+                    action: toastAction(for: toast),
+                    onDismiss: { service.dismissToast() }
                 )
                 .id(toast.id)
                 .zIndex(10)
@@ -277,7 +278,7 @@ private final class TabSwitchAnimator: NSObject, UIViewControllerAnimatedTransit
     }
 
     func transitionDuration(using transitionContext: UIViewControllerContextTransitioning?) -> TimeInterval {
-        0.24
+        0.22
     }
 
     func animateTransition(using transitionContext: UIViewControllerContextTransitioning) {
@@ -290,30 +291,45 @@ private final class TabSwitchAnimator: NSObject, UIViewControllerAnimatedTransit
 
         let container = transitionContext.containerView
         let finalFrame = transitionContext.finalFrame(for: toVC)
-        let offset: CGFloat = 18 * direction
 
         fromView.layer.removeAllAnimations()
         toView.layer.removeAllAnimations()
         fromView.transform = .identity
-        fromView.alpha = 1
+        toView.transform = .identity
 
         toView.frame = finalFrame.isEmpty ? container.bounds : finalFrame
-        toView.transform = CGAffineTransform(translationX: offset, y: 0)
         toView.alpha = 0
         container.addSubview(toView)
+        toView.layoutIfNeeded()
+
+        let fromSnapshot = fromView.snapshotView(afterScreenUpdates: false)
+        if let fromSnapshot {
+            fromSnapshot.frame = fromView.frame
+            container.addSubview(fromSnapshot)
+            fromView.isHidden = true
+        }
+
+        let slideOffset: CGFloat = -14 * direction
 
         UIView.animate(
             withDuration: transitionDuration(using: transitionContext),
             delay: 0,
             options: [.curveEaseOut, .allowUserInteraction]
         ) {
-            fromView.alpha = 0
-            fromView.transform = CGAffineTransform(translationX: -offset * 0.65, y: 0)
             toView.alpha = 1
-            toView.transform = .identity
+            if let fromSnapshot {
+                fromSnapshot.alpha = 0
+                fromSnapshot.transform = CGAffineTransform(translationX: slideOffset, y: 0)
+            } else {
+                fromView.alpha = 0
+            }
         } completion: { _ in
+            fromSnapshot?.removeFromSuperview()
+            fromView.isHidden = false
             fromView.transform = .identity
             fromView.alpha = 1
+            toView.transform = .identity
+            toView.alpha = 1
             if !transitionContext.transitionWasCancelled {
                 fromView.removeFromSuperview()
             }

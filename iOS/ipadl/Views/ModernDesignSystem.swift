@@ -485,6 +485,9 @@ struct ModernFloatingToast: View {
     var iconGradient: LinearGradient = AppTheme.emeraldGradient
     var actionTitle: String? = nil
     var action: (() -> Void)? = nil
+    var onDismiss: (() -> Void)? = nil
+
+    @State private var dragOffset: CGFloat = 0
 
     var body: some View {
         let toastContent = HStack(spacing: 12) {
@@ -537,5 +540,30 @@ struct ModernFloatingToast: View {
         }
         .padding(.horizontal, 16)
         .padding(.bottom, 12)
+        .offset(y: dragOffset)
+        .opacity(max(0.2, 1.0 - Double(max(0, dragOffset)) / 120.0))
+        .gesture(
+            DragGesture(minimumDistance: 8, coordinateSpace: .local)
+                .onChanged { value in
+                    guard dragOffset != 0 || abs(value.translation.height) >= abs(value.translation.width) * 0.7 else {
+                        return
+                    }
+                    if value.translation.height > 0 {
+                        dragOffset = value.translation.height
+                    } else {
+                        dragOffset = value.translation.height * 0.2
+                    }
+                }
+                .onEnded { value in
+                    if (value.translation.height > 28 || value.predictedEndTranslation.height > 65),
+                       let onDismiss {
+                        onDismiss()
+                    } else {
+                        withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
+                            dragOffset = 0
+                        }
+                    }
+                }
+        )
     }
 }
